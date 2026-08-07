@@ -11,7 +11,8 @@
   },
   "scripts": {
     "check": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:live": "bun run scripts/live-test.ts"
   },
   "dependencies": {
     "@extractus/article-extractor": "8.1.0",

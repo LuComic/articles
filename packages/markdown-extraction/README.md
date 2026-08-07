@@ -79,3 +79,15 @@ discovery data.
 Use this package only in server-side SvelteKit code, such as
 `+page.server.ts`, `+server.ts`, or modules under `$lib/server`. Fetching and
 parsing third-party pages should not run in the browser.
+
+## Bounded live test
+
+Run the generated URL rows through the real TypeScript extractor, capped at
+five articles per source and five reported links per article:
+
+```bash
+bun run test:live
+```
+
+Markdown files and a metadata-focused `report.json` are written to
+`/tmp/news-markdown-live-test` by default.

@@ -8,6 +8,7 @@ import type {
 } from "./types.js";
 import { feedExtract, isFeedBacked } from "./internal/feed.js";
 import { fetchUrl } from "./internal/fetch.js";
+import { metadataFromHtml } from "./internal/dom.js";
 import {
   acceptRecord,
   articleRecord,
@@ -22,7 +23,12 @@ import {
   readabilityExtract,
 } from "./internal/site-extractors.js";
 import type { HtmlExtractor } from "./internal/types.js";
-import { errorMessage, errorType, validateHttpUrl } from "./internal/utils.js";
+import {
+  errorMessage,
+  errorType,
+  uniqueStrings,
+  validateHttpUrl,
+} from "./internal/utils.js";
 
 const COMBINED_METHOD = "typescript_url_to_markdown_fallback_extractor";
 
@@ -108,9 +114,16 @@ async function tryHtmlExtractors(
   attempts: ExtractionError[],
   extractors: HtmlExtractor[],
 ): Promise<ArticleRecord | null> {
+  const documentMetadata = metadataFromHtml(html, finalUrl);
   for (const extractor of extractors) {
     try {
       const candidate = await extractor(row, html, finalUrl, options);
+      candidate.publishedAt ||= documentMetadata.publishedAt;
+      candidate.modifiedAt ||= documentMetadata.modifiedAt;
+      candidate.images = uniqueStrings([
+        ...documentMetadata.images,
+        ...(candidate.images || []),
+      ]);
       const record = articleRecord(row, finalUrl, candidate);
       const [ok, problem] = acceptRecord(record, options);
       if (ok) {

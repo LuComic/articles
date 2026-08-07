@@ -174,6 +174,174 @@ export function mediaFromDocument(
   return { images: uniqueStrings(images), links: uniqueStrings(links) };
 }
 
+export function metadataFromHtml(
+  html: string,
+  baseUrl: string,
+): {
+  publishedAt: string | null;
+  modifiedAt: string | null;
+  images: string[];
+} {
+  const document = parseDocument(html, baseUrl);
+  const structured = structuredMetadata(document, baseUrl);
+  const publishedAt =
+    metaContent(
+      document,
+      "article:published_time",
+      "og:published_time",
+      "datePublished",
+      "date",
+      "date.created",
+      "publish-date",
+      "published_time",
+      "parsely-pub-date",
+    ) ||
+    attr(
+      document.querySelector(
+        'time[itemprop="datePublished"][datetime], article time[datetime], main time[datetime], time[datetime]',
+      ),
+      "datetime",
+    ) ||
+    structured.publishedAt ||
+    visiblePublishedAt(document);
+  const modifiedAt =
+    metaContent(
+      document,
+      "article:modified_time",
+      "og:modified_time",
+      "dateModified",
+      "last-modified",
+    ) || structured.modifiedAt;
+  const socialImages = selectAll(
+    document,
+    'meta[property="og:image"], meta[property="og:image:secure_url"], meta[name="twitter:image"], meta[name="twitter:image:src"], link[rel="image_src"]',
+  )
+    .map((node) =>
+      absoluteUrl(
+        node.getAttribute("content") || node.getAttribute("href"),
+        baseUrl,
+      ),
+    )
+    .filter((url): url is string => Boolean(url));
+  const documentImages = selectAll(
+    document,
+    "article img, main img, article source, main source",
+  )
+    .map((node) => imageUrl(node, baseUrl))
+    .filter((url): url is string => Boolean(url));
+  return {
+    publishedAt,
+    modifiedAt,
+    images: uniqueStrings([
+      ...socialImages,
+      ...structured.images,
+      ...documentImages,
+    ]),
+  };
+}
+
+function visiblePublishedAt(document: Document): string | null {
+  const selectors = [
+    ".card-text.vp-date",
+    ".node__details__meta strong",
+    ".news-detail__date",
+    ".the_title small",
+    ".date-tags",
+    "article .post-date",
+    "article .article-date",
+    "article .published",
+    "article > p:first-child",
+  ];
+  const datePattern = new RegExp(
+    [
+      "\\b\\d{1,2}[./-]\\d{1,2}[./-]20\\d{2}\\b",
+      "\\b\\d{1,2}\\.?\\s+(?:jaanuar|veebruar|märts|aprill|mai|juuni|juuli|august|september|oktoober|november|detsember|january|february|march|april|may|june|july|august|september|october|november|december)\\w*\\s+20\\d{2}(?:,\\s*\\d{1,2}[.:]\\d{2})?\\b",
+    ].join("|"),
+    "i",
+  );
+  for (const selector of selectors) {
+    for (const node of selectAll(document, selector)) {
+      const text = cleanText(node.textContent);
+      if (text.length > 160) continue;
+      const match = datePattern.exec(text);
+      if (match) return match[0];
+    }
+  }
+  return null;
+}
+
+function structuredMetadata(
+  document: Document,
+  baseUrl: string,
+): {
+  publishedAt: string | null;
+  modifiedAt: string | null;
+  images: string[];
+} {
+  const published: string[] = [];
+  const modified: string[] = [];
+  const images: string[] = [];
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    collectText(record.datePublished, published);
+    collectText(record.dateCreated, published);
+    collectText(record.dateModified, modified);
+    collectImages(record.image, images, baseUrl);
+    collectImages(record.thumbnailUrl, images, baseUrl);
+    Object.values(record).forEach(visit);
+  };
+  for (const script of selectAll(document, 'script[type="application/ld+json"]')) {
+    try {
+      visit(JSON.parse(script.textContent || ""));
+    } catch {
+      // Invalid JSON-LD should not prevent article extraction.
+    }
+  }
+  return {
+    publishedAt: published[0] || null,
+    modifiedAt: modified[0] || null,
+    images: uniqueStrings(images),
+  };
+}
+
+function collectText(value: unknown, output: string[]): void {
+  if (typeof value === "string" && cleanText(value)) {
+    output.push(cleanText(value));
+  }
+}
+
+function collectImages(value: unknown, output: string[], baseUrl: string): void {
+  if (typeof value === "string") {
+    const url = absoluteUrl(value, baseUrl);
+    if (url) output.push(url);
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item) => collectImages(item, output, baseUrl));
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  const record = value as Record<string, unknown>;
+  collectImages(record.url || record.contentUrl || record.thumbnailUrl, output, baseUrl);
+}
+
+function imageUrl(node: Element, baseUrl: string): string | null {
+  const direct =
+    node.getAttribute("src") ||
+    node.getAttribute("data-src") ||
+    node.getAttribute("data-original") ||
+    node.getAttribute("data-lazy-src");
+  if (direct) return absoluteUrl(direct, baseUrl);
+  const srcset = node.getAttribute("srcset") || node.getAttribute("data-srcset");
+  const candidate = srcset?.split(",")[0]?.trim().split(/\s+/)[0];
+  return absoluteUrl(candidate, baseUrl);
+}
+
 function absolutizeMedia(document: Document, baseUrl: string): void {
   for (const node of selectAll(document, "a[href]")) {
     const href = absoluteUrl(node.getAttribute("href"), baseUrl);

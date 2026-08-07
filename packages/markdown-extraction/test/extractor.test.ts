@@ -111,6 +111,51 @@ describe("url-to-markdown extractor", () => {
     expect(result.record?.extraction_method).toBe("feed_based_full_content");
     expect(result.record?.title).toBe("Feed story");
   });
+
+  it("enriches every HTML extractor with JSON-LD dates and social images", async () => {
+    const url = "https://example.test/news/metadata-story";
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <meta property="og:title" content="Metadata story">
+          <meta property="og:image" content="/images/social.jpg">
+          <script type="application/ld+json">
+            {"@type":"NewsArticle","datePublished":"2026-08-06T09:08:53Z","image":{"url":"/images/schema.jpg"}}
+          </script>
+        </head>
+        <body>
+          <article>
+            <h1>Metadata story</h1>
+            <p>${longParagraph}</p>
+            <p>${longParagraph}</p>
+          </article>
+        </body>
+      </html>`;
+
+    const result = await tryExtractArticle(url, testOptions(html, url));
+
+    expect(result.record?.published_at).toBe("2026-08-06T09:08:53Z");
+    expect(result.record?.images).toContain(
+      "https://example.test/images/social.jpg",
+    );
+    expect(result.record?.images).toContain(
+      "https://example.test/images/schema.jpg",
+    );
+  });
+
+  it("uses a constrained visible publish-date fallback", async () => {
+    const url = "https://example.test/news/visible-date";
+    const html = `<!doctype html>
+      <html><body><main><article>
+        <h1>Visible date story</h1>
+        <p class="news-detail__date">2. August 2026</p>
+        <p>${longParagraph}</p><p>${longParagraph}</p>
+      </article></main></body></html>`;
+
+    const result = await tryExtractArticle(url, testOptions(html, url));
+
+    expect(result.record?.published_at).toBe("2. August 2026");
+  });
 });
 
 function testOptions(html: string, url: string): ToMarkdownOptions {

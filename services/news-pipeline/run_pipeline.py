@@ -38,6 +38,13 @@ def parse_args() -> argparse.Namespace:
         help="Limit how many unique article URLs are written.",
     )
     parser.add_argument(
+        "--urls-per-source",
+        type=int,
+        default=None,
+        metavar="NUMBER",
+        help="Limit how many unique article URLs are written for each source.",
+    )
+    parser.add_argument(
         "--sources-only",
         action="store_true",
         help="Run source discovery without URL extraction.",
@@ -163,6 +170,8 @@ def main() -> int:
     ]
     if args.urls is not None:
         command.extend(["--limit", str(args.urls)])
+    if args.urls_per_source is not None:
+        command.extend(["--limit-per-source", str(args.urls_per_source)])
     run(command)
     return 0
 

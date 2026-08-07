@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import ssl
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -15,7 +14,8 @@ from pathlib import Path
 from collections import deque
 from typing import Any, Iterable
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
-from urllib.request import Request, urlopen
+
+import requests
 
 USER_AGENT = "PublicSectorNewsUrlExtractor/0.1 (+contact@example.com)"
 ARTICLE_PATH_RE = re.compile(
@@ -24,6 +24,16 @@ ARTICLE_PATH_RE = re.compile(
 )
 DATED_PATH_RE = re.compile(r"/20\d{2}([/-]\d{1,2}){1,2}|/20\d{2}/", re.I)
 SKIP_EXTENSIONS = (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".zip", ".jpg", ".png")
+NON_ARTICLE_SLUGS = {
+    "kogemuslood",
+    "koik-postitused",
+    "lobistidega-kohtumised",
+    "meie_uudised",
+    "soprade_uudised",
+    "rss-voog",
+    "rss",
+    "feed",
+}
 
 
 @dataclass
@@ -91,6 +101,8 @@ def normalize_url(url: str, base: str | None = None) -> str | None:
 
 def looks_like_article(url: str, title: str = "") -> bool:
     parsed = urlparse(url)
+    if parsed.path.rstrip("/").rsplit("/", 1)[-1].lower() in NON_ARTICLE_SLUGS:
+        return False
     lowered = f"{parsed.path} {title}".lower()
     if any(term in lowered for term in ("kontakt", "privacy", "privaatsus", "sitemap")):
         return False
@@ -100,20 +112,16 @@ def looks_like_article(url: str, title: str = "") -> bool:
 
 
 def fetch(url: str, timeout: int = 25) -> tuple[str, str, str]:
-    context = None
-    try:
-        import certifi
-
-        context = ssl.create_default_context(cafile=certifi.where())
-    except Exception:
-        context = ssl.create_default_context()
-    req = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
-    with urlopen(req, timeout=timeout, context=context) as response:
-        final_url = response.geturl()
-        content_type = response.headers.get("Content-Type", "")
-        charset = response.headers.get_content_charset() or "utf-8"
-        body = response.read().decode(charset, errors="replace")
-        return final_url, content_type, body
+    response = requests.get(
+        url,
+        timeout=timeout,
+        headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+    )
+    response.raise_for_status()
+    content_type = response.headers.get("Content-Type", "")
+    if not response.encoding:
+        response.encoding = response.apparent_encoding or "utf-8"
+    return response.url, content_type, response.text
 
 
 def parse_feed(xml_text: str, route_url: str) -> Iterable[dict[str, str]]:
@@ -317,6 +325,7 @@ def latest_item_rows(ctx: RouteContext) -> Iterable[dict[str, Any]]:
 def discover_diverse_urls(
     data: dict[str, Any],
     limit: int | None,
+    limit_per_source: int | None,
     timeout: int,
     delay: float,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -329,6 +338,9 @@ def discover_diverse_urls(
         for ctx in routes:
             pending[source_domain].extend(latest_item_rows(ctx))
     seen: set[str] = set()
+    selected_by_source: dict[str, int] = {
+        source_domain: 0 for source_domain, _ in sources
+    }
     rows: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
@@ -337,6 +349,13 @@ def discover_diverse_urls(
         for source_domain in list(routes_by_source):
             if limit is not None and len(rows) >= limit:
                 break
+            if (
+                limit_per_source is not None
+                and selected_by_source[source_domain] >= limit_per_source
+            ):
+                del routes_by_source[source_domain]
+                del pending[source_domain]
+                continue
 
             queue = pending[source_domain]
             routes = routes_by_source[source_domain]
@@ -366,6 +385,7 @@ def discover_diverse_urls(
                     continue
                 seen.add(item["url"])
                 rows.append(item)
+                selected_by_source[source_domain] += 1
                 made_progress = True
                 break
 
@@ -396,6 +416,12 @@ def main() -> int:
         default=None,
         help="Maximum number of unique article URLs to write.",
     )
+    parser.add_argument(
+        "--limit-per-source",
+        type=int,
+        default=None,
+        help="Maximum number of unique article URLs to write for each source.",
+    )
     args = parser.parse_args()
 
     data = json.loads(Path(args.sources).read_text(encoding="utf-8"))
@@ -406,6 +432,7 @@ def main() -> int:
     rows, errors = discover_diverse_urls(
         data,
         limit=args.limit,
+        limit_per_source=args.limit_per_source,
         timeout=args.timeout,
         delay=args.delay,
     )

@@ -14,6 +14,7 @@
     "pipeline": "python3 services/news-pipeline/run_pipeline.py",
     "pipeline:urls": "python3 services/news-pipeline/run_pipeline.py --skip-source-finding",
     "pipeline:sources": "python3 services/news-pipeline/run_pipeline.py --sources-only",
+    "pipeline:normalize-sources": "python3 services/news-pipeline/finding-sources/normalize_task_sources.py --input TASK_SOURCES.md --output services/news-pipeline/finding-sources/public_sector_sources.json --max-links-per-source 5",
     "pipeline:check": "python3 services/news-pipeline/run_pipeline.py --check",
     "check:markdown": "bun run --cwd packages/markdown-extraction check",
     "test:markdown": "bun run --cwd packages/markdown-extraction test"

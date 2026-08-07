@@ -41,6 +41,12 @@ Discover all configured sources but write only 20 article URLs:
 python3 run_pipeline.py --urls 20
 ```
 
+Cap article URLs at five per source:
+
+```bash
+python3 run_pipeline.py --skip-source-finding --urls-per-source 5
+```
+
 Limited URL output is selected round-robin across sources: one URL per source
 before a second URL is taken from any source. If fewer usable sources are found
 than requested URLs, sources can therefore appear more than once, but article
@@ -80,4 +86,12 @@ Outputs:
 finding-sources/public_sector_sources.json
 extracting-urls/news_urls.json
 extracting-urls/errors.json
+```
+
+Normalize the repository's Markdown source table without probing the network.
+Each organization may contain up to five links by default:
+
+```bash
+cd finding-sources
+python3 normalize_task_sources.py
 ```
