@@ -1,100 +1,76 @@
 <script lang="ts">
-	import AbstractBanner from '$lib/components/AbstractBanner.svelte';
-	import AsbstractImage from '$lib/components/AsbstractImage.svelte';
+	import { resolve } from '$app/paths';
+	import ArticleImage from '$lib/components/ArticleImage.svelte';
 	import type { PageProps } from './$types.js';
 
 	let { data }: PageProps = $props();
-	let failedImages = $state(new Set<string>());
-
-	const showImage = (url: string | null): url is string => Boolean(url && !failedImages.has(url));
-
-	function markImageFailed(url: string) {
-		failedImages = new Set([...failedImages, url]);
-	}
 </script>
 
-<section class="w-full border-b border-(--line) py-7">
-	<h1 class="display-font text-4xl md:text-5xl">
+<svelte:head><title>Uudiste ülevaade</title></svelte:head>
+
+<header class="border-b border-(--line) py-7">
+	<h1 class="display-font max-w-4xl text-4xl md:text-5xl">
 		Avaliku sektori aktuaalsed ja usaldusväärsed uudised käeulatuses.
 	</h1>
-</section>
+	<p class="mt-3 text-sm text-(--muted)">{data.totalArticles} artiklit</p>
+</header>
 
-<main class="grid grid-cols-1 gap-7 pt-7 lg:grid-cols-[1fr_320px]">
-	<section class="grid grid-cols-1 gap-x-5 gap-y-6 sm:grid-cols-2 lg:grid-cols-4">
-		<article class="grid content-start border-b border-(--line) pb-5 sm:col-span-2 sm:row-span-2">
-			{#if data.lead}
-				{#if showImage(data.lead.imageUrl)}
-					<img
-						class="mb-3 aspect-[1.18] w-full rounded border border-(--line) object-cover"
-						src={data.lead.imageUrl}
-						alt=""
-						onerror={() => markImageFailed(data.lead?.imageUrl ?? '')}
+{#if data.lead}
+	<div class="grid gap-7 py-7 lg:grid-cols-[minmax(0,1fr)_minmax(14rem,25%)]">
+		<section
+			aria-label="Hiljutised uudised"
+			class="grid content-start gap-x-5 gap-y-6 sm:grid-cols-2 lg:grid-cols-4"
+		>
+			<article class="border-b border-(--line) pb-5 sm:col-span-2 lg:row-span-2">
+				<a href={resolve('/article/[slug]', { slug: data.lead.slug })} class="group block">
+					<ArticleImage
+						url={data.lead.imageUrl}
+						topic={data.lead.topic}
+						class="mb-3 aspect-[1.18]"
+						eager
 					/>
-				{:else}
-					<AsbstractImage class="mb-3 aspect-[1.18]" topic={data.lead.topic} />
-				{/if}
-				<h2 class="display-font mb-3 text-3xl font-medium md:text-4xl">
-					<a class="hover:underline hover:underline-offset-4" href={data.lead.url}>
-						<span class="underline underline-offset-4">Hiljutine: </span>
+					<span class="topic-tag">{data.lead.topic}</span>
+					<h2 class="display-font mt-2 mb-3 text-3xl group-hover:underline md:text-4xl">
 						{data.lead.title}
-					</a>
-				</h2>
+					</h2>
+				</a>
 				<p class="text-(--muted)">{data.lead.summary}</p>
-				<div class="published mt-4">{data.lead.publishedLabel}</div>
-			{:else}
-				<h2 class="display-font mb-3 text-3xl font-medium md:text-4xl">
-					Väljavõetud uudiseid pole veel saadaval
-				</h2>
-				<p class="text-(--muted)">
-					Kui väljavõtja tagastab uudised, liigub siia kõige hilisema avaldamisajaga lugu.
+				<p class="mt-3 text-sm text-(--muted)">
+					{data.lead.sourceName} · {data.lead.publishedLabel}
 				</p>
-				<div class="published mt-4">Avaldamisaeg puudub</div>
-			{/if}
-		</article>
-
-		{#each data.latest as item (item.url)}
-			<article class="grid min-h-60 content-start border-b border-(--line) pb-5">
-				{#if showImage(item.imageUrl)}
-					<img
-						class="mb-3 aspect-square w-full rounded border border-(--line) object-cover"
-						src={item.imageUrl}
-						alt=""
-						onerror={() => markImageFailed(item.imageUrl ?? '')}
-					/>
-				{:else}
-					<AsbstractImage class="mb-3 aspect-square" topic={item.topic} />
-				{/if}
-				<div class="meta mb-2">{item.topic}</div>
-				<h3 class="display-font text-lg font-medium">
-					<a class="hover:underline hover:underline-offset-4" href={item.url}>{item.title}</a>
-				</h3>
-				<div class="mt-2.5 text-sm text-(--muted)">
-					{item.sourceName} | {item.readMinutes} min lugemist
-				</div>
 			</article>
-		{/each}
-	</section>
 
-	<aside class="border-(--line) lg:border-l lg:pl-7">
-		<div class="meta">Veel uudiseid</div>
-		{#each data.randomNews as item (item.url)}
-			<article class="flex flex-col gap-2 border-b border-(--line) py-4">
-				<h3 class="display-font text-lg font-medium">
-					<a class="hover:underline hover:underline-offset-4" href={item.url}>{item.title}</a>
-				</h3>
-				<div class="text-sm text-(--muted)">{item.sourceName}</div>
-			</article>
-		{/each}
+			{#each data.latest as item (item.slug)}
+				<article class="border-b border-(--line) pb-5">
+					<a href={resolve('/article/[slug]', { slug: item.slug })} class="group block">
+						<ArticleImage url={item.imageUrl} topic={item.topic} class="mb-3 aspect-square" />
+						<span class="topic-tag">{item.topic}</span>
+						<h2 class="display-font mt-2 text-lg group-hover:underline">{item.title}</h2>
+					</a>
+					<p class="mt-2 text-sm text-(--muted)">
+						{item.sourceName} · {item.readMinutes} min lugemist
+					</p>
+				</article>
+			{/each}
+		</section>
 
-		{#if data.errors.length}
-			<div class="mt-6 border-t border-(--line) pt-5">
-				<div class="meta mb-2">Väljavõtte märkused</div>
-				<p class="text-(--muted)">
-					Selle ülevaate koostamisel tagastas väljavõtja {data.errors.length} teadet.
-				</p>
-			</div>
+		{#if data.moreNews.length}
+			<aside class="border-(--line) lg:border-l lg:pl-6">
+				<h2 class="display-font text-2xl">Veel uudiseid</h2>
+				{#each data.moreNews as item (item.slug)}
+					<article class="border-b border-(--line) py-4">
+						<a
+							class="display-font block text-lg hover:underline"
+							href={resolve('/article/[slug]', { slug: item.slug })}
+						>
+							{item.title}
+						</a>
+						<p class="mt-1 text-sm text-(--muted)">{item.sourceName}</p>
+					</article>
+				{/each}
+			</aside>
 		{/if}
-	</aside>
-</main>
-
-<AbstractBanner topic="rahandus" />
+	</div>
+{:else}
+	<p class="py-7 text-(--muted)">Uudiseid pole veel saadaval.</p>
+{/if}

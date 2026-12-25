@@ -10,6 +10,7 @@
     "typescript": "^6.0.3"
   },
   "scripts": {
+    "dev": "bun run --cwd apps/users dev",
     "dev:users": "bun run --cwd apps/users dev",
     "pipeline": "uv run --project services/news-pipeline python services/news-pipeline/run_pipeline.py",
     "pipeline:urls": "uv run --project services/news-pipeline python services/news-pipeline/run_pipeline.py --skip-source-finding",

@@ -36,7 +36,8 @@
 	},
 	"dependencies": {
 		"@fontsource-variable/libre-franklin": "^5.3.1",
-		"@news/markdown-extraction": "workspace:*"
+		"@news/markdown-extraction": "workspace:*",
+		"jsdom": "31.3.0"
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",

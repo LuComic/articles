@@ -724,4 +724,49 @@ describe("batch extraction", () => {
       new URL("/images/hero.jpg", ministry).href,
     );
   });
+
+  it("extracts published_at from Yoast WebPage JSON-LD and visible block-title dates", async () => {
+    const html = `<!doctype html><html lang="en-US">
+      <head>
+        <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebPage","name":"Nasdaq welcomes Timbro Group","datePublished":"2026-11-30T13:02:17+00:00"}]}</script>
+      </head>
+      <body><main>
+        <h2 class="big-title">Nasdaq welcomes Timbro Group to the First North market</h2>
+        <h2 class="block-title">30.11.2026 <em>RIG, TLN, VLN</em></h2>
+        <p>${longParagraph}</p><p>${longParagraph}</p>
+      </main></body></html>`;
+    const result = await tryExtractArticle(
+      { url: "https://nasdaqbaltic.com/news/timbro" },
+      testOptions(html, "https://nasdaqbaltic.com/news/timbro"),
+    );
+    expect(result.record?.published_at).toBe("2026-11-30T13:02:17+00:00");
+  });
+
+  it("extracts DD-MM-YYYYTHH:MM:SS+ZZ:ZZ meta dates and visible English month dates", async () => {
+    const html = `<!doctype html><html lang="et">
+      <head>
+        <meta property="article:published_time" content="18-12-2026T00:00:00+02:00">
+      </head>
+      <body><article>
+        <h1>Prognoos: majanduskasvu periood</h1>
+        <p>${longParagraph}</p><p>${longParagraph}</p>
+      </article></body></html>`;
+    const result = await tryExtractArticle(
+      { url: "https://www.eestipank.ee/press/prognoos-18122026" },
+      testOptions(html, "https://www.eestipank.ee/press/prognoos-18122026"),
+    );
+    expect(result.record?.published_at).toBe("2026-12-18T00:00:00+02:00");
+
+    const visibleHtml = `<!doctype html><html lang="en">
+      <body><main>
+        <h1>Press release</h1>
+        <div class="block-title">30.11.2026 <em>RIG, TLN, VLN</em></div>
+        <p>${longParagraph}</p><p>${longParagraph}</p>
+      </main></body></html>`;
+    const visibleResult = await tryExtractArticle(
+      { url: "https://example.org/news/release" },
+      testOptions(visibleHtml, "https://example.org/news/release"),
+    );
+    expect(visibleResult.record?.published_at).toBe("2026-11-30");
+  });
 });

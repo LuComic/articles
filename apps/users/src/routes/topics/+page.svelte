@@ -1,75 +1,46 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
 	import AbstractBanner from '$lib/components/AbstractBanner.svelte';
-	import AsbstractImage from '$lib/components/AsbstractImage.svelte';
+	import ArticleImage from '$lib/components/ArticleImage.svelte';
 	import TopicList from '$lib/components/TopicList.svelte';
 	import type { PageProps } from './$types.js';
 
 	let { data }: PageProps = $props();
-	let failedImages = $state(new Set<string>());
-
-	const shownArticles = $derived(data.articles);
-
-	const showImage = (url: string | null): url is string => Boolean(url && !failedImages.has(url));
-
-	function markImageFailed(url: string) {
-		failedImages = new Set([...failedImages, url]);
-	}
 </script>
 
+<svelte:head><title>{data.topic?.label ?? 'Teemad'} — Uudiste ülevaade</title></svelte:head>
+
 {#if data.topic === null}
-	<TopicList />
+	<TopicList topicCounts={data.topicCounts} />
 {:else}
-	<section class="py-5">
-		<AbstractBanner topic={data.topic} />
-	</section>
+	<header class="border-b border-(--line) py-5">
+		<AbstractBanner topic={data.topic.label} heading />
+		<p class="mt-4 text-(--muted)">{data.topic.description}</p>
+		<p class="mt-2 text-sm font-medium">{data.topicCounts[data.topic.slug] ?? 0} artiklit</p>
+	</header>
 
-	<section class="flex flex-col gap-4 pb-8">
-		{#each shownArticles as article, index (article.final_url || article.url)}
-			<a
-				class="grid grid-cols-[auto_1fr] gap-2 py-2 hover:bg-(--hover-gray)"
-				href={article.final_url || article.url}
-			>
-				{#if showImage(data.articleImages[index])}
-					<img
-						class="h-full max-h-36 w-auto max-w-40 rounded object-cover"
-						src={data.articleImages[index]}
-						alt=""
-						onerror={() => markImageFailed(data.articleImages[index] ?? '')}
-					/>
-				{:else}
-					<div class="h-full max-h-36 w-40">
-						<AsbstractImage class="h-full w-full" topic={data.topic} />
-					</div>
-				{/if}
-				<div class="flex flex-col gap-2">
-					<div class="meta">
-						{article.source_name ?? article.source_domain ?? 'Tundmatu allikas'}
-					</div>
-					<h2 class="display-font text-xl">
-						{article.title ?? 'Pealkirjata avalik teade'}
-					</h2>
-					{#if article.lead}
-						<p class="text-sm text-(--muted)">{article.lead}</p>
-					{/if}
-					<div class="published">{article.published_at ?? 'Avaldamisaeg puudub'}</div>
-				</div>
-			</a>
-		{:else}
-			<article class="border-b border-(--line) pb-5 sm:col-span-2 lg:col-span-3">
-				<h2 class="display-font text-2xl font-medium">Uudiseid pole veel saadaval</h2>
-				<p class="mt-2 text-(--muted)">
-					Kui väljavõtja tagastab uudised, ilmuvad selle teema alla hiljutised lood.
-				</p>
-			</article>
-		{/each}
-	</section>
-
-	{#if data.errors.length}
-		<section class="border-t border-(--line) py-5">
-			<div class="meta mb-2">Väljavõtte märkused</div>
-			<p class="text-(--muted)">
-				Selle ülevaate koostamisel tagastas väljavõtja {data.errors.length} teadet.
-			</p>
-		</section>
+	{#if data.articles.length}
+		<ul>
+			{#each data.articles as article (article.slug)}
+				<li class="border-b border-(--line)">
+					<a
+						href={resolve('/article/[slug]', { slug: article.slug })}
+						class="group grid grid-cols-[5rem_minmax(0,1fr)] items-start gap-3 py-4 transition-colors hover:bg-(--hover-gray) sm:grid-cols-[10rem_minmax(0,1fr)] sm:gap-5"
+					>
+						<ArticleImage url={article.imageUrl} topic={article.topic} class="aspect-[4/3]" />
+						<div>
+							<p class="text-sm text-(--muted)">{article.sourceName}</p>
+							<h2 class="display-font mt-1 text-xl group-hover:underline">{article.title}</h2>
+							<p class="mt-2 text-sm leading-relaxed text-(--muted)">{article.summary}</p>
+							<p class="mt-2 text-sm text-(--muted)">
+								{article.publishedLabel} · {article.readMinutes} min lugemist
+							</p>
+						</div>
+					</a>
+				</li>
+			{/each}
+		</ul>
+	{:else}
+		<p class="py-6 text-(--muted)">Selle teema kohta pole veel uudiseid.</p>
 	{/if}
 {/if}

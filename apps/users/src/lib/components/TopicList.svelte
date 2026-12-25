@@ -1,25 +1,23 @@
 <script lang="ts">
-	import AbstractBanner from '$lib/components/AbstractBanner.svelte';
+	import { resolve } from '$app/paths';
+	import AbstractBanner from './AbstractBanner.svelte';
+	import { TOPIC_DEFINITIONS } from '$lib/topics.js';
+
+	let { topicCounts }: { topicCounts?: Record<string, number> } = $props();
 </script>
 
-<h1 class="display-font my-5 text-4xl md:text-5xl">Teemad</h1>
-<div class="flex w-full flex-col gap-4">
-	<a href="/topics?topic=valitsus" class="hover:opacity-90">
-		<AbstractBanner topic="Valitsus" />
-	</a>
-	<a href="/topics?topic=rahandus" class="hover:opacity-90">
-		<AbstractBanner topic="Rahandus" />
-	</a>
-	<a href="/topics?topic=andmed" class="hover:opacity-90">
-		<AbstractBanner topic="Andmed" />
-	</a>
-	<a href="/topics?topic=kliima" class="hover:opacity-90">
-		<AbstractBanner topic="Kliima" />
-	</a>
-	<a href="/topics?topic=majandus" class="hover:opacity-90">
-		<AbstractBanner topic="Majandus" />
-	</a>
-	<a href="/topics?topic=turvalisus" class="hover:opacity-90">
-		<AbstractBanner topic="Turvalisus" />
-	</a>
-</div>
+<h1 class="display-font my-6 text-4xl md:text-5xl">Teemad</h1>
+<ul class="grid gap-x-6 gap-y-8 sm:grid-cols-2 lg:grid-cols-3">
+	{#each TOPIC_DEFINITIONS as topic (topic.slug)}
+		<li class="border-b border-(--line)">
+			<a
+				href={resolve(`/topics?topic=${topic.slug}`)}
+				class="block rounded-sm transition-colors hover:bg-(--hover-gray)"
+			>
+				<AbstractBanner topic={topic.label} />
+				<p class="px-2 pt-3 text-(--muted)">{topic.description}</p>
+				<p class="px-2 pt-2 pb-4 text-sm font-medium">{topicCounts?.[topic.slug] ?? 0} artiklit</p>
+			</a>
+		</li>
+	{/each}
+</ul>

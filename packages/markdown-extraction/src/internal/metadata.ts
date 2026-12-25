@@ -29,11 +29,24 @@ function articleSchema(document: Document): JsonObject {
     const id = stringValue(node["@id"]);
     if (id) byId.set(id, node);
   }
-  const article = nodes.find((node) =>
-    asArray(node["@type"]).some((type) =>
-      /^(?:https?:\/\/schema\.org\/)?(?:NewsArticle|Article|ReportageNewsArticle)$/i.test(
-        String(type),
+  const article =
+    nodes.find((node) =>
+      asArray(node["@type"]).some((type) =>
+        /^(?:https?:\/\/schema\.org\/)?(?:NewsArticle|Article|ReportageNewsArticle|BlogPosting|PressRelease)$/i.test(
+          String(type),
+        ),
       ),
+    ) ||
+    nodes.find((node) =>
+      asArray(node["@type"]).some((type) =>
+        /^(?:https?:\/\/schema\.org\/)?(?:WebPage|ItemPage|CollectionPage)$/i.test(
+          String(type),
+        ),
+      ),
+    );
+  const webPage = nodes.find((node) =>
+    asArray(node["@type"]).some((type) =>
+      /^(?:https?:\/\/schema\.org\/)?(?:WebPage|ItemPage)$/i.test(String(type)),
     ),
   );
   if (!article) return {};
@@ -45,8 +58,17 @@ function articleSchema(document: Document): JsonObject {
       const target = byId.get(stringValue(obj["@id"]));
       return target ? { ...target, ...obj } : item;
     });
+  const isWebPageOnly =
+    !asArray(article["@type"]).some((type) =>
+      /^(?:https?:\/\/schema\.org\/)?(?:NewsArticle|Article|ReportageNewsArticle|BlogPosting|PressRelease)$/i.test(
+        String(type),
+      ),
+    );
   return {
     ...article,
+    name: isWebPageOnly ? undefined : article.name,
+    datePublished: article.datePublished ?? webPage?.datePublished,
+    dateModified: article.dateModified ?? webPage?.dateModified,
     author: resolve(article.author),
     image: resolve(article.image),
   };
@@ -107,7 +129,7 @@ export function pageMetadata(
         ),
       ) ||
       metaContent(document, "og:title", "twitter:title") ||
-      textOf(document.querySelector("h1")),
+      textOf(document.querySelector("h1, h2.big-title")),
     lead:
       stringValue(schema.description) ||
       stringValue(schema.abstract) ||
@@ -181,15 +203,21 @@ function visiblePublishedAt(document: Document): string | null {
     ".news-detail__date",
     ".the_title small",
     ".date-tags",
+    ".block-title",
     "article .post-date",
     "article .article-date",
     "article .published",
+    "article [class*='date']",
+    "main [class*='date']",
     "article > p:first-child",
   ];
+  const monthNames =
+    "jaanuar|veebruar|märts|marts|aprill|mai|juuni|juuli|august|september|oktoober|november|detsember|january|february|march|april|may|june|july|august|september|october|november|december";
   const datePattern = new RegExp(
     [
       "\\b\\d{1,2}[./-]\\d{1,2}[./-]20\\d{2}\\b",
-      "\\b\\d{1,2}\\.?\\s+(?:jaanuar|veebruar|märts|marts|aprill|mai|juuni|juuli|august|september|oktoober|november|detsember|january|february|march|april|may|june|july|august|september|october|november|december)\\w*\\s+20\\d{2}(?:,\\s*\\d{1,2}[.:]\\d{2})?\\b",
+      `\\b\\d{1,2}\\.?\\s+(?:${monthNames})\\w*\\s+20\\d{2}(?:,\\s*\\d{1,2}[.:]\\d{2})?\\b`,
+      `\\b(?:${monthNames})\\s+\\d{1,2},?\\s+20\\d{2}\\b`,
     ].join("|"),
     "i",
   );
@@ -209,20 +237,35 @@ export function normalizeDate(value: unknown): string | null {
   const raw = stringValue(value);
   if (!raw) return null;
   const estonian =
-    /^(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?:(?:\s*\|\s*|\s+|,\s*)(\d{1,2})[.:](\d{2})(?::(\d{2}))?)?$/.exec(
+    /^(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?:(?:\s*\|\s*|\s+|,\s*|T)(\d{1,2})[.:](\d{2})(?::(\d{2}))?(Z|[+-]\d{2}:?\d{2})?)?$/i.exec(
       raw,
     );
   const namedMonth =
     /^(\d{1,2})\.?\s+([a-zäöüõ]+)\s+(\d{4})(?:(?:,\s*|\s+)(\d{1,2})[.:](\d{2})(?::(\d{2}))?)?$/i.exec(
       raw,
     );
+  const englishMonthFirst =
+    /^([a-z]+)\s+(\d{1,2}),?\s+(\d{4})(?:(?:,\s*|\s+)(\d{1,2})[.:](\d{2})(?::(\d{2}))?)?$/i.exec(
+      raw,
+    );
   let iso = raw;
   if (estonian) {
-    const [, day, month, year, hour, minute, second] = estonian;
+    const [, day, month, year, hour, minute, second, offset] = estonian;
     iso = `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
-    if (hour) iso += `T${hour.padStart(2, "0")}:${minute}:${second || "00"}`;
+    if (hour) {
+      iso += `T${hour.padStart(2, "0")}:${minute}:${second || "00"}${offset || ""}`;
+    }
   } else if (namedMonth) {
     const [, day, monthWord, year, hour, minute, second] = namedMonth;
+    const lowered = monthWord.toLowerCase();
+    const monthKey = Object.keys(MONTH_MAP).find((key) =>
+      lowered.startsWith(key),
+    );
+    if (!monthKey) return null;
+    iso = `${year}-${MONTH_MAP[monthKey]}-${day.padStart(2, "0")}`;
+    if (hour) iso += `T${hour.padStart(2, "0")}:${minute}:${second || "00"}`;
+  } else if (englishMonthFirst) {
+    const [, monthWord, day, year, hour, minute, second] = englishMonthFirst;
     const lowered = monthWord.toLowerCase();
     const monthKey = Object.keys(MONTH_MAP).find((key) =>
       lowered.startsWith(key),
