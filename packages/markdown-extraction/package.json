@@ -15,20 +15,20 @@
     "test:live": "bun run scripts/live-test.ts"
   },
   "dependencies": {
-    "@extractus/article-extractor": "8.1.0",
+    "@extractus/article-extractor": "9.0.1",
     "@mozilla/readability": "0.6.0",
-    "chardet": "2.1.1",
-    "fast-xml-parser": "5.8.0",
-    "iconv-lite": "0.7.2",
-    "jsdom": "29.1.1",
-    "turndown": "7.2.4",
+    "chardet": "2.2.1",
+    "fast-xml-parser": "5.12.2",
+    "iconv-lite": "0.7.3",
+    "jsdom": "31.3.0",
+    "turndown": "7.2.5",
     "turndown-plugin-gfm": "1.0.2"
   },
   "devDependencies": {
-    "@types/jsdom": "28.0.3",
-    "@types/node": "25.9.1",
+    "@types/jsdom": "30.0.0",
+    "@types/node": "26.6.12",
     "@types/turndown": "5.0.6",
     "typescript": "6.0.3",
-    "vitest": "4.1.8"
+    "vitest": "5.1.2"
   }
 }
