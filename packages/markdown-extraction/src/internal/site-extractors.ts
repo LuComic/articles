@@ -1,53 +1,9 @@
 import { extractFromHtml } from "@extractus/article-extractor";
 import { Readability } from "@mozilla/readability";
-import { JSDOM } from "jsdom";
-import type {
-  ExtractionConfidence,
-  ToMarkdownOptions,
-  UrlRow,
-} from "../types.js";
-import {
-  attr,
-  htmlFromNodes,
-  htmlToPlainText,
-  innerHtml,
-  mediaFromDocument,
-  mediaFromHtml,
-  metaContent,
-  parseDocument,
-  selectAll,
-  textFromNodes,
-  textOf,
-  textOfElement,
-} from "./dom.js";
+import type { UrlRow } from "../types.js";
+import { cleanBody, parseDocument, textOf } from "./dom.js";
 import type { Candidate, HtmlExtractor } from "./types.js";
-import {
-  absoluteUrl,
-  cleanText,
-  domainFromUrl,
-  uniqueStrings,
-} from "./utils.js";
-
-const VPORTAL_DOMAINS = new Set([
-  "valitsus.ee",
-  "fin.ee",
-  "justdigi.ee",
-  "kliimaministeerium.ee",
-  "keskkonnaamet.ee",
-  "konkurentsiamet.ee",
-  "transpordiamet.ee",
-]);
-
-type ExtractusArticle = {
-  title?: string;
-  description?: string;
-  image?: string;
-  author?: string;
-  content?: string;
-  published?: string;
-  source?: string;
-  links?: unknown[];
-};
+import { cleanText, domainFromUrl } from "./utils.js";
 
 export const deterministicSelectorExtract: HtmlExtractor = Object.assign(
   deterministicSelectorExtractImpl,
@@ -56,9 +12,7 @@ export const deterministicSelectorExtract: HtmlExtractor = Object.assign(
 
 export const extractusExtract: HtmlExtractor = Object.assign(
   extractusExtractImpl,
-  {
-    methodName: "extractus_article_extractor",
-  },
+  { methodName: "extractus_article_extractor" },
 );
 
 export const readabilityExtract: HtmlExtractor = Object.assign(
@@ -66,182 +20,215 @@ export const readabilityExtract: HtmlExtractor = Object.assign(
   { methodName: "readability_boilerplate_removal" },
 );
 
+export function isArchiveOrTeaserPage(document: Document): boolean {
+  const nonTeaserNews = Array.from(
+    document.querySelectorAll(
+      "article.node--type-news:not(.node--view-mode-teaser)",
+    ),
+  ).filter((node) => !node.closest(".node--view-mode-teaser, article.teaser"));
+  if (nonTeaserNews.length === 1) {
+    return false;
+  }
+  const teasers = document.querySelectorAll(
+    ".node--view-mode-teaser, article.teaser",
+  );
+  if (teasers.length >= 2) {
+    return true;
+  }
+  const main = document.querySelector("main") || document.body || document;
+  const articles = Array.from(main.querySelectorAll("article"));
+  if (articles.length >= 2) {
+    const linkedCards = articles.filter(
+      (art) =>
+        Boolean(art.querySelector("h2 a[href], h3 a[href], a.read-more[href]")) &&
+        !art.querySelector("h1"),
+    );
+    if (
+      linkedCards.length >= 2 &&
+      !main.querySelector(
+        "article.node--view-mode-full, .field--name-field-news-components",
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isInTeaser(node: Element | null): boolean {
+  return Boolean(node?.closest(".node--view-mode-teaser, article.teaser"));
+}
+
+function nonOverlappingElements(nodes: HTMLElement[]): HTMLElement[] {
+  const kept: HTMLElement[] = [];
+  for (const node of nodes) {
+    if (kept.includes(node)) continue;
+    if (kept.some((existing) => existing.contains(node))) continue;
+    for (let i = kept.length - 1; i >= 0; i--) {
+      if (node.contains(kept[i])) {
+        kept.splice(i, 1);
+      }
+    }
+    kept.push(node);
+  }
+  return kept;
+}
+
+function combineElements(
+  document: Document,
+  nodes: HTMLElement[],
+): HTMLElement | null {
+  const filtered = nonOverlappingElements(nodes);
+  if (!filtered.length) return null;
+  if (filtered.length === 1) return filtered[0];
+  const wrapper = document.createElement("div");
+  for (const node of filtered) {
+    wrapper.append(node.cloneNode(true));
+  }
+  return wrapper;
+}
+
 function deterministicSelectorExtractImpl(
   row: UrlRow,
-  html: string,
+  document: Document,
   finalUrl: string,
-  _options: ToMarkdownOptions,
 ): Candidate {
-  const document = parseDocument(html, finalUrl);
-  const domain = (cleanText(row.source_domain) || domainFromUrl(finalUrl) || "")
-    .replace(/^www\./, "")
-    .toLowerCase();
-  let title: string | null = null;
-  let lead: string | null = null;
-  let bodyText = "";
-  let bodyHtml = "";
-  let author: string | null = null;
-  let publishedAt: string | null = null;
-  let modifiedAt: string | null = null;
-  let tags: string[] = [];
-  let confidence: ExtractionConfidence = "medium";
-
-  if (VPORTAL_DOMAINS.has(domain)) {
-    const article =
-      document.querySelector("article.node--type-news") ||
-      document.querySelector("main");
-    const titleNode =
-      document.querySelector("h1") || document.querySelector(".page-title");
-    const leadNode = document.querySelector(".field--name-field-lead-text");
-    let bodyNodes = selectAll(
-      document,
-      ".field--name-field-news-components .field--name-field-text-section-content",
-    );
-    if (!bodyNodes.length) {
-      bodyNodes = selectAll(
-        document,
-        ".field--name-body, .field--name-field-text-section-content",
-      );
-    }
-    const authorNode = document.querySelector(
-      ".field--name-field-news-authors",
-    );
-    const dateNode = document.querySelector(
-      ".card-text.vp-date time, .card-text.vp-date, time[datetime]",
-    );
-    title = textOf(titleNode);
-    lead = textOf(leadNode);
-    bodyText = textFromNodes(bodyNodes) || textOfElement(article);
-    bodyHtml = htmlFromNodes(bodyNodes) || innerHtml(article);
-    author = textOf(authorNode);
-    publishedAt = attr(dateNode, "datetime") || textOf(dateNode);
-    tags = selectAll(
-      document,
-      ".field--name-field-keywords a, .field--name-field-keywords .field__item",
-    )
-      .map((node) => textOf(node))
-      .filter((tag): tag is string => Boolean(tag));
-    confidence = bodyNodes.length ? "high" : "medium";
-  } else if (domain === "politsei.ee" || domain === "rescue.ee") {
-    const main = document.querySelector("main#maincontent");
-    const titleNode = document.querySelector(
-      "main#maincontent .content h1, main#maincontent h1",
-    );
-    const timeNode = document.querySelector("main#maincontent time[datetime]");
-    const bodyNode =
-      document.querySelector("main#maincontent section.componentized") || main;
-    title = textOf(titleNode);
-    bodyText = textOfElement(bodyNode);
-    bodyHtml = innerHtml(bodyNode);
-    publishedAt = attr(timeNode, "datetime");
-    confidence = bodyNode ? "high" : "medium";
-  } else if (domain === "stat.ee") {
-    const article =
-      document.querySelector("article.node--type-article") ||
-      document.querySelector("main");
-    const titleNode = document.querySelector("h1.page-title, h1");
-    const leadNode = document.querySelector(".field--name-field-summary-news");
-    const bodyNode = document.querySelector(".field--name-body");
-    title = textOf(titleNode);
-    lead = textOf(leadNode);
-    bodyText = textOfElement(bodyNode) || textOfElement(article);
-    bodyHtml = innerHtml(bodyNode) || innerHtml(article);
-    confidence = bodyNode ? "high" : "medium";
-  } else {
-    const titleNode = document.querySelector(
-      "article.post h1, h1.entry-title, h1",
-    );
-    const bodyNode = document.querySelector(
-      ".entry-content, article .content, article, main",
-    );
-    title = textOf(titleNode) || metaContent(document, "og:title");
-    bodyText = textOfElement(bodyNode);
-    bodyHtml = innerHtml(bodyNode);
+  if (isArchiveOrTeaserPage(document)) {
+    throw new Error("Archive or multi-teaser page detected");
   }
+  const domain = (cleanText(row.source_domain) || domainFromUrl(finalUrl) || "")
+    .toLowerCase()
+    .replace(/^www\./, "");
+  const leadSelector =
+    ".field--name-field-lead-text, .field--name-field-summary-news";
+  const allComponents = Array.from(
+    document.querySelectorAll<HTMLElement>(".field--name-field-news-components"),
+  ).filter((node) => !isInTeaser(node));
+  const pageLead =
+    Array.from(document.querySelectorAll<HTMLElement>(leadSelector)).find(
+      (node) => !isInTeaser(node),
+    ) || null;
+  const candidateArticle = (node: Element | null): HTMLElement | null => {
+    const art = node?.closest<HTMLElement>("article") || null;
+    return art && !isInTeaser(art) ? art : null;
+  };
+  const drupal =
+    candidateArticle(allComponents[0] || null) ||
+    Array.from(
+      document.querySelectorAll<HTMLElement>(
+        "article.node--type-news:not(.node--view-mode-teaser), article.node--type-article:not(.node--view-mode-teaser)",
+      ),
+    ).find((node) => !isInTeaser(node)) ||
+    candidateArticle(pageLead);
+  const scope = drupal || document;
+  const lead =
+    Array.from(scope.querySelectorAll<HTMLElement>(leadSelector)).find(
+      (node) => !isInTeaser(node),
+    ) || pageLead;
 
-  title = title || metaContent(document, "og:title", "twitter:title");
-  publishedAt =
-    publishedAt || metaContent(document, "article:published_time", "date");
-  modifiedAt = modifiedAt || metaContent(document, "article:modified_time");
+  let body: HTMLElement | null = null;
+  let high = true;
 
-  const media = mediaFromDocument(
-    document,
-    finalUrl,
-    "article img[src], main img[src]",
-    "article a[href], main a[href]",
+  if (drupal || allComponents.length || lead || domain === "stat.ee") {
+    const drupalContainers = Array.from(
+      scope.querySelectorAll<HTMLElement>(
+        ".field--name-body, .field--name-field-news-components",
+      ),
+    ).filter((node) => !isInTeaser(node));
+    body = combineElements(document, drupalContainers);
+    // Some Drupal templates put prose and rich components directly in the news node.
+    if (!body && drupal) {
+      body = drupal.cloneNode(true) as HTMLElement;
+      for (const item of body.querySelectorAll(
+        `h1, ${leadSelector}, .field--name-field-news-authors, .field--name-field-keywords, .vp-date, footer`,
+      ))
+        item.remove();
+    }
+    if (!body) {
+      const sections = Array.from(
+        scope.querySelectorAll<HTMLElement>(
+          ".field--name-field-text-section-content",
+        ),
+      ).filter((node) => !isInTeaser(node));
+      body = combineElements(document, sections);
+    }
+  }
+  if (!body && (domain === "politsei.ee" || domain === "rescue.ee")) {
+    body = document.querySelector("main#maincontent section.componentized");
+  }
+  if (!body) {
+    body =
+      document.querySelector<HTMLElement>("article.post .entry-content") ||
+      document.querySelector<HTMLElement>(
+        '.entry-content, [itemprop~="articleBody"], .article-body, .post-content',
+      );
+    if (isInTeaser(body)) body = null;
+    high = false;
+  }
+  if (!body) throw new Error("No specific article body selector matched");
+
+  const tags = Array.from(
+    scope.querySelectorAll(
+      ".field--name-field-keywords a, .field--name-field-keywords .field__item",
+    ),
+    (node) => cleanText(node.textContent),
   );
   return {
-    title,
-    lead,
-    bodyText,
-    bodyHtml,
-    author,
-    publishedAt,
-    modifiedAt,
+    title: textOf(
+      scope.querySelector("h1.entry-title, h1.page-title, article h1, main h1"),
+    ),
+    lead: textOf(lead),
+    body: cleanBody(body, finalUrl),
+    author: textOf(scope.querySelector(".field--name-field-news-authors")),
     tags,
-    language: document.documentElement.getAttribute("lang"),
-    images: media.images,
-    links: media.links,
-    extractionMethod: "deterministic_site_family_selectors",
-    extractionConfidence: confidence,
+    extractionMethod: deterministicSelectorExtract.methodName,
+    extractionConfidence: high ? "high" : "medium",
   };
 }
 
 async function extractusExtractImpl(
   _row: UrlRow,
-  html: string,
+  document: Document,
   finalUrl: string,
-  _options: ToMarkdownOptions,
 ): Promise<Candidate> {
-  const article = (await extractFromHtml(html, finalUrl, {
-    descriptionLengthThreshold: 120,
-    contentLengthThreshold: 200,
-  })) as ExtractusArticle | null;
-  if (!article?.content) {
+  const article = await extractFromHtml(
+    document.documentElement.outerHTML,
+    finalUrl,
+    {
+      descriptionLengthThreshold: 0,
+      contentLengthThreshold: 200,
+    },
+  );
+  if (!article?.content)
     throw new Error("Article extractor returned no content");
-  }
-  const media = mediaFromHtml(article.content, finalUrl);
-  const image = absoluteUrl(article.image, finalUrl);
   return {
     title: article.title,
     lead: article.description,
-    bodyHtml: article.content,
-    bodyText: htmlToPlainText(article.content, finalUrl),
+    body: cleanBody(parseDocument(article.content, finalUrl).body, finalUrl),
     author: article.author,
     publishedAt: article.published,
-    images: uniqueStrings([...(image ? [image] : []), ...media.images]),
-    links: media.links,
-    extractionMethod: "extractus_article_extractor",
+    extractionMethod: extractusExtract.methodName,
     extractionConfidence: "medium",
   };
 }
 
 function readabilityExtractImpl(
   _row: UrlRow,
-  html: string,
+  document: Document,
   finalUrl: string,
-  _options: ToMarkdownOptions,
 ): Candidate {
-  const dom = new JSDOM(html, { url: finalUrl });
-  const document = dom.window.document.cloneNode(true) as Document;
-  const parsed = new Readability(document, {
+  const parsed = new Readability(document.cloneNode(true) as Document, {
     charThreshold: 200,
   }).parse();
-  if (!parsed?.content && !parsed?.textContent) {
-    throw new Error("Readability returned no content");
-  }
-  const media = mediaFromHtml(parsed.content || "", finalUrl);
+  if (!parsed?.content) throw new Error("Readability returned no content");
   return {
     title: parsed.title,
     lead: parsed.excerpt,
-    bodyHtml: parsed.content,
-    bodyText: parsed.textContent,
+    body: cleanBody(parseDocument(parsed.content, finalUrl).body, finalUrl),
     author: parsed.byline,
     publishedAt: parsed.publishedTime,
     language: parsed.lang,
-    images: media.images,
-    links: media.links,
-    extractionMethod: "readability_boilerplate_removal",
+    extractionMethod: readabilityExtract.methodName,
     extractionConfidence: "medium",
   };
 }

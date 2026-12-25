@@ -1,5 +1,5 @@
 import type { PageServerLoad } from './$types.js';
-import { tryExtractArticle, type ArticleRecord, type UrlRow } from '@news/markdown-extraction';
+import { extractArticles, type ArticleRecord, type UrlRow } from '@news/markdown-extraction';
 import fetchedUrls from '../../../../../services/news-pipeline/extracting-urls/news_urls.json' with { type: 'json' };
 
 const TOPICS: Record<string, string> = {
@@ -25,21 +25,19 @@ export const load: PageServerLoad = async ({ url }) => {
 	}
 
 	const rows = (fetchedUrls as UrlRow[]).slice(0, 16);
-	const results = [];
+	const batch = await extractArticles(rows, {
+		concurrency: 4,
+		perDomainDelayMs: 250
+	});
 
-	for (const row of rows) {
-		results.push(await tryExtractArticle(row));
-	}
-
-	const articles = results.flatMap(({ record }) => (record ? [record] : []));
+	const articles = batch.articles;
 	const articleImages = articles.map((article) => firstValidImage(article));
-	const errors = results.flatMap((result) => result.errors);
 
 	return {
 		topic,
 		articles,
 		articleImages,
-		errors
+		errors: batch.all_attempt_errors
 	};
 };
 

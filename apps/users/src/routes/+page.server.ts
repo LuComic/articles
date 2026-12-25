@@ -1,16 +1,20 @@
 import type { PageServerLoad } from './$types.js';
-import { tryExtractArticle, type UrlRow } from '@news/markdown-extraction';
+import { extractArticles, type UrlRow } from '@news/markdown-extraction';
 import { buildDashboardData } from '$lib/newsDashboard.js';
 import fetchedUrls from '../../../../services/news-pipeline/extracting-urls/news_urls.json' with { type: 'json' };
 
 export const load: PageServerLoad = async () => {
 	const rows = (fetchedUrls as UrlRow[]).slice(0, 16);
-	const results = await Promise.all(rows.map((row) => tryExtractArticle(row)));
+	const batch = await extractArticles(rows, {
+		concurrency: 4,
+		perDomainDelayMs: 250
+	});
 
-	const articles = results.flatMap(({ record }, index) =>
-		record ? [{ article: record, row: rows[index] }] : []
+	const articles = batch.urls.flatMap((status) =>
+		status.success && status.article_index !== null
+			? [{ article: batch.articles[status.article_index], row: status.row }]
+			: []
 	);
-	const errors = results.flatMap((result) => result.errors);
 
-	return buildDashboardData(articles, rows, errors);
+	return buildDashboardData(articles, rows, batch.all_attempt_errors);
 };

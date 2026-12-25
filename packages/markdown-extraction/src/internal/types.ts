@@ -1,31 +1,27 @@
-import type {
-  ExtractionConfidence,
-  ToMarkdownOptions,
-  UrlRow,
-} from "../types.js";
+import type { ExtractionConfidence, UrlRow } from "../types.js";
 
-export interface Candidate {
+export interface ArticleMetadata {
   title?: string | null;
   lead?: string | null;
-  bodyText?: string | null;
-  bodyHtml?: string | null;
-  bodyMarkdown?: string | null;
   author?: string | null;
   publishedAt?: string | null;
   modifiedAt?: string | null;
   tags?: string[];
   language?: string | null;
   images?: string[];
-  links?: string[];
+}
+
+export interface Candidate extends ArticleMetadata {
+  body: HTMLElement;
   extractionMethod: string;
   extractionConfidence: ExtractionConfidence;
+  feedContentKind?: "full" | "summary";
 }
 
 export type HtmlExtractor = ((
   row: UrlRow,
-  html: string,
+  document: Document,
   finalUrl: string,
-  options: ToMarkdownOptions,
 ) => Candidate | Promise<Candidate>) & {
   methodName: string;
 };

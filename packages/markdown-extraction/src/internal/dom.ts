@@ -2,7 +2,7 @@
 
 import { JSDOM } from "jsdom";
 import TurndownService from "turndown";
-import turndownPluginGfm from "turndown-plugin-gfm";
+import * as turndownPluginGfm from "turndown-plugin-gfm";
 import {
   absoluteUrl,
   cleanText,
@@ -17,21 +17,95 @@ export function parseDocument(html: string, url: string): Document {
   return new JSDOM(html, { url }).window.document;
 }
 
+const NON_CONTENT = [
+  "script",
+  "style",
+  "noscript",
+  "nav",
+  "aside",
+  "form",
+  "iframe[src*='share']",
+  "[role=navigation]",
+  ".breadcrumb",
+  ".breadcrumbs",
+  ".pager",
+  ".pagination",
+  ".share",
+  ".share-button",
+  ".share-buttons",
+  ".share-links",
+  ".social-share",
+  ".social-sharing",
+  ".sharing",
+  ".addtoany_list",
+  ".a2a_kit",
+  ".print",
+  ".print-button",
+  ".print-link",
+  ".print-controls",
+  ".btn-print",
+  ".related",
+  ".related-articles",
+  ".related-news",
+  ".related-posts",
+  ".field--name-field-related-news",
+  ".field--name-field-related-articles",
+  ".entry-footer",
+  ".post-navigation",
+  ".comments",
+  ".cookie-banner",
+  "button[onclick*='print']",
+  "a[onclick*='print']",
+].join(",");
+
+export function cleanBody(body: HTMLElement, baseUrl: string): HTMLElement {
+  const copy = body.cloneNode(true) as HTMLElement;
+  for (const widget of copy.querySelectorAll(NON_CONTENT)) {
+    widget.remove();
+  }
+  // An empty layout table has no heading row for Turndown's GFM plugin.
+  for (const table of copy.querySelectorAll("table")) {
+    if (!table.rows.length) table.replaceWith(...table.childNodes);
+  }
+  absolutizeMedia(copy, baseUrl);
+  return copy;
+}
+
 export function composeBodyMarkdown(
   title: string | null,
   lead: string | null,
-  bodyHtml: string | null,
+  body: HTMLElement,
   bodyText: string,
-  baseUrl: string,
 ): string {
-  const contentMarkdown = normalizeMarkdown(
-    bodyHtml ? htmlToMarkdown(bodyHtml, baseUrl) : bodyText,
-  );
+  const turndown = new TurndownService({
+    headingStyle: "atx",
+    codeBlockStyle: "fenced",
+    bulletListMarker: "-",
+    emDelimiter: "*",
+    strongDelimiter: "**",
+  });
+  const gfmPlugin =
+    turndownPluginGfm.gfm ??
+    (
+      turndownPluginGfm as unknown as {
+        default?: { gfm?: typeof turndownPluginGfm.gfm };
+      }
+    ).default?.gfm;
+  if (gfmPlugin) {
+    turndown.use(gfmPlugin);
+  }
+  turndown.addRule("accordionHeading", {
+    filter: (node) =>
+      node.nodeName === "SUMMARY" ||
+      (node.nodeName === "BUTTON" && node.hasAttribute("aria-expanded")),
+    replacement: (content) => `\n\n**${content.trim()}**\n\n`,
+  });
+  const contentMarkdown = normalizeMarkdown(turndown.turndown(body));
   const parts: string[] = [];
   if (title && !startsWithHeading(contentMarkdown, title)) {
     parts.push(`# ${title}`);
   }
-  if (lead && !contentMarkdown.toLowerCase().includes(lead.toLowerCase())) {
+  if (lead && !cleanText(bodyText).toLowerCase().includes(lead.toLowerCase())) {
     parts.push(`**${lead}**`);
   }
   if (contentMarkdown) {
@@ -40,94 +114,56 @@ export function composeBodyMarkdown(
   return normalizeMarkdown(parts.join("\n\n"));
 }
 
-export function htmlToMarkdown(html: string, baseUrl: string): string {
-  const document = parseDocument(html, baseUrl);
-  absolutizeMedia(document, baseUrl);
-  const turndown = new TurndownService({
-    headingStyle: "atx",
-    codeBlockStyle: "fenced",
-    bulletListMarker: "-",
-    emDelimiter: "*",
-    strongDelimiter: "**",
-  });
-  turndown.use(turndownPluginGfm.gfm);
-  turndown.remove(["script", "style", "noscript"]);
-  return normalizeMarkdown(turndown.turndown(document.body || document));
-}
-
-export function htmlToPlainText(html: string, baseUrl: string): string {
-  if (!html) {
-    return "";
-  }
-  const document = parseDocument(html, baseUrl);
-  return textOfElement(document.body);
-}
-
-export function textFromNodes(nodes: Element[]): string {
-  return nodes
-    .map((node) => textOfElement(node))
-    .filter(Boolean)
-    .join("\n\n");
-}
-
-export function htmlFromNodes(nodes: Element[]): string {
-  return nodes
-    .map((node) => node.innerHTML)
-    .filter(Boolean)
-    .join("\n");
-}
-
 export function textOf(node: Element | null): string | null {
-  const text = cleanText(node?.textContent);
-  return text || null;
+  return cleanText(node?.textContent) || null;
 }
 
-export function textOfElement(node: Element | null): string {
-  if (!node) {
-    return "";
-  }
+const BLOCK_TAGS = new Set([
+  "article",
+  "aside",
+  "blockquote",
+  "caption",
+  "details",
+  "div",
+  "figcaption",
+  "figure",
+  "footer",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "header",
+  "li",
+  "main",
+  "p",
+  "section",
+  "summary",
+  "table",
+  "tr",
+  "ul",
+  "ol",
+]);
+
+export function textOfElement(node: Element): string {
   const chunks: string[] = [];
   const walk = (current: Node) => {
     if (current.nodeType === current.TEXT_NODE) {
       chunks.push(current.textContent || "");
       return;
     }
-    if (current.nodeType !== current.ELEMENT_NODE) {
-      return;
-    }
-    const element = current as Element;
-    const tag = element.tagName.toLowerCase();
-    if (["script", "style", "noscript", "svg"].includes(tag)) {
-      return;
-    }
-    if (tag === "br") {
-      chunks.push("\n");
-      return;
-    }
-    if (tag === "li") {
-      chunks.push("\n- ");
-    }
-    for (const child of Array.from(element.childNodes)) {
-      walk(child);
-    }
-    if (isBlockTag(tag)) {
-      chunks.push("\n\n");
-    }
+    if (current.nodeType !== current.ELEMENT_NODE) return;
+    const tag = (current as Element).tagName.toLowerCase();
+    if (["script", "style", "noscript", "svg"].includes(tag)) return;
+    if (tag === "br" || BLOCK_TAGS.has(tag)) chunks.push("\n");
+    if (tag === "li") chunks.push("- ");
+    for (const child of current.childNodes) walk(child);
+    if (tag === "th" || tag === "td") chunks.push(" ");
+    if (BLOCK_TAGS.has(tag)) chunks.push("\n");
   };
   walk(node);
   return paragraphText(chunks.join(""));
-}
-
-export function selectAll(document: Document, selector: string): Element[] {
-  return Array.from(document.querySelectorAll(selector));
-}
-
-export function innerHtml(node: Element | null): string {
-  return node?.innerHTML || "";
-}
-
-export function attr(node: Element | null, name: string): string | null {
-  return node?.getAttribute(name) || null;
 }
 
 export function metaContent(
@@ -135,250 +171,80 @@ export function metaContent(
   ...names: string[]
 ): string | null {
   for (const name of names) {
-    const node =
-      document.querySelector(`meta[property="${cssEscape(name)}"]`) ||
-      document.querySelector(`meta[name="${cssEscape(name)}"]`) ||
-      document.querySelector(`meta[itemprop="${cssEscape(name)}"]`);
-    const content = node?.getAttribute("content");
-    if (content) {
-      return cleanText(content);
-    }
+    const key = cssEscape(name);
+    const node = document.querySelector(
+      `meta[property="${key}"], meta[name="${key}"], meta[itemprop="${key}"]`,
+    );
+    const value = cleanText(node?.getAttribute("content"));
+    if (value) return value;
   }
   return null;
 }
 
-export function mediaFromHtml(
-  html: string,
-  baseUrl: string,
-): { images: string[]; links: string[] } {
-  return mediaFromDocument(
-    parseDocument(html, baseUrl),
-    baseUrl,
-    "img[src]",
-    "a[href]",
+export function bodyMedia(body: HTMLElement) {
+  const anchors = Array.from(body.querySelectorAll("a[href]"));
+  const linkedChars = anchors.reduce(
+    (n, node) => n + cleanText(node.textContent).length,
+    0,
   );
-}
-
-export function mediaFromDocument(
-  document: Document,
-  baseUrl: string,
-  imageSelector: string,
-  linkSelector: string,
-): { images: string[]; links: string[] } {
-  const images = selectAll(document, imageSelector)
-    .map((node) => absoluteUrl(node.getAttribute("src"), baseUrl))
-    .filter((url): url is string => Boolean(url));
-  const links = selectAll(document, linkSelector)
-    .map((node) => absoluteUrl(node.getAttribute("href"), baseUrl))
-    .filter((url): url is string => Boolean(url));
-  return { images: uniqueStrings(images), links: uniqueStrings(links) };
-}
-
-export function metadataFromHtml(
-  html: string,
-  baseUrl: string,
-): {
-  publishedAt: string | null;
-  modifiedAt: string | null;
-  images: string[];
-} {
-  const document = parseDocument(html, baseUrl);
-  const structured = structuredMetadata(document, baseUrl);
-  const publishedAt =
-    metaContent(
-      document,
-      "article:published_time",
-      "og:published_time",
-      "datePublished",
-      "date",
-      "date.created",
-      "publish-date",
-      "published_time",
-      "parsely-pub-date",
-    ) ||
-    attr(
-      document.querySelector(
-        'time[itemprop="datePublished"][datetime], article time[datetime], main time[datetime], time[datetime]',
-      ),
-      "datetime",
-    ) ||
-    structured.publishedAt ||
-    visiblePublishedAt(document);
-  const modifiedAt =
-    metaContent(
-      document,
-      "article:modified_time",
-      "og:modified_time",
-      "dateModified",
-      "last-modified",
-    ) || structured.modifiedAt;
-  const socialImages = selectAll(
-    document,
-    'meta[property="og:image"], meta[property="og:image:secure_url"], meta[name="twitter:image"], meta[name="twitter:image:src"], link[rel="image_src"]',
-  )
-    .map((node) =>
-      absoluteUrl(
-        node.getAttribute("content") || node.getAttribute("href"),
-        baseUrl,
-      ),
-    )
-    .filter((url): url is string => Boolean(url));
-  const documentImages = selectAll(
-    document,
-    "article img, main img, article source, main source",
-  )
-    .map((node) => imageUrl(node, baseUrl))
-    .filter((url): url is string => Boolean(url));
   return {
-    publishedAt,
-    modifiedAt,
-    images: uniqueStrings([
-      ...socialImages,
-      ...structured.images,
-      ...documentImages,
-    ]),
+    images: uniqueStrings(
+      Array.from(body.querySelectorAll("img[src]"), (img) =>
+        img.getAttribute("src")!,
+      ),
+    ),
+    links: uniqueStrings(anchors.map((a) => a.getAttribute("href")!)),
+    linkDensity: linkedChars / Math.max(1, cleanText(body.textContent).length),
   };
-}
-
-function visiblePublishedAt(document: Document): string | null {
-  const selectors = [
-    ".card-text.vp-date",
-    ".node__details__meta strong",
-    ".news-detail__date",
-    ".the_title small",
-    ".date-tags",
-    "article .post-date",
-    "article .article-date",
-    "article .published",
-    "article > p:first-child",
-  ];
-  const datePattern = new RegExp(
-    [
-      "\\b\\d{1,2}[./-]\\d{1,2}[./-]20\\d{2}\\b",
-      "\\b\\d{1,2}\\.?\\s+(?:jaanuar|veebruar|märts|aprill|mai|juuni|juuli|august|september|oktoober|november|detsember|january|february|march|april|may|june|july|august|september|october|november|december)\\w*\\s+20\\d{2}(?:,\\s*\\d{1,2}[.:]\\d{2})?\\b",
-    ].join("|"),
-    "i",
-  );
-  for (const selector of selectors) {
-    for (const node of selectAll(document, selector)) {
-      const text = cleanText(node.textContent);
-      if (text.length > 160) continue;
-      const match = datePattern.exec(text);
-      if (match) return match[0];
-    }
-  }
-  return null;
-}
-
-function structuredMetadata(
-  document: Document,
-  baseUrl: string,
-): {
-  publishedAt: string | null;
-  modifiedAt: string | null;
-  images: string[];
-} {
-  const published: string[] = [];
-  const modified: string[] = [];
-  const images: string[] = [];
-  const visit = (value: unknown): void => {
-    if (Array.isArray(value)) {
-      value.forEach(visit);
-      return;
-    }
-    if (!value || typeof value !== "object") return;
-    const record = value as Record<string, unknown>;
-    collectText(record.datePublished, published);
-    collectText(record.dateCreated, published);
-    collectText(record.dateModified, modified);
-    collectImages(record.image, images, baseUrl);
-    collectImages(record.thumbnailUrl, images, baseUrl);
-    Object.values(record).forEach(visit);
-  };
-  for (const script of selectAll(document, 'script[type="application/ld+json"]')) {
-    try {
-      visit(JSON.parse(script.textContent || ""));
-    } catch {
-      // Invalid JSON-LD should not prevent article extraction.
-    }
-  }
-  return {
-    publishedAt: published[0] || null,
-    modifiedAt: modified[0] || null,
-    images: uniqueStrings(images),
-  };
-}
-
-function collectText(value: unknown, output: string[]): void {
-  if (typeof value === "string" && cleanText(value)) {
-    output.push(cleanText(value));
-  }
-}
-
-function collectImages(value: unknown, output: string[], baseUrl: string): void {
-  if (typeof value === "string") {
-    const url = absoluteUrl(value, baseUrl);
-    if (url) output.push(url);
-    return;
-  }
-  if (Array.isArray(value)) {
-    value.forEach((item) => collectImages(item, output, baseUrl));
-    return;
-  }
-  if (!value || typeof value !== "object") return;
-  const record = value as Record<string, unknown>;
-  collectImages(record.url || record.contentUrl || record.thumbnailUrl, output, baseUrl);
 }
 
 function imageUrl(node: Element, baseUrl: string): string | null {
-  const direct =
-    node.getAttribute("src") ||
-    node.getAttribute("data-src") ||
-    node.getAttribute("data-original") ||
-    node.getAttribute("data-lazy-src");
-  if (direct) return absoluteUrl(direct, baseUrl);
-  const srcset = node.getAttribute("srcset") || node.getAttribute("data-srcset");
-  const candidate = srcset?.split(",")[0]?.trim().split(/\s+/)[0];
-  return absoluteUrl(candidate, baseUrl);
+  const lazy = absoluteUrl(
+    node.getAttribute("data-src") || node.getAttribute("data-lazy-src"),
+    baseUrl,
+  );
+  if (lazy) return lazy;
+  const srcset =
+    node.getAttribute("data-srcset") || node.getAttribute("srcset");
+  if (srcset) {
+    let best: string | null = null;
+    let size = 0;
+    for (const source of srcset.split(",")) {
+      const [path, descriptor] = source.trim().split(/\s+/);
+      const url = absoluteUrl(path, baseUrl);
+      const width = parseFloat(descriptor) || 1;
+      if (url && width >= size) {
+        best = url;
+        size = width;
+      }
+    }
+    if (best) return best;
+  }
+  return absoluteUrl(node.getAttribute("src"), baseUrl);
 }
 
-function absolutizeMedia(document: Document, baseUrl: string): void {
-  for (const node of selectAll(document, "a[href]")) {
-    const href = absoluteUrl(node.getAttribute("href"), baseUrl);
-    if (href) {
-      node.setAttribute("href", href);
+// Resolve lazy attributes before generic extractors or Turndown can strip them.
+function absolutizeMedia(root: HTMLElement, baseUrl: string): void {
+  for (const link of root.querySelectorAll("a[href]")) {
+    const href = absoluteUrl(link.getAttribute("href"), baseUrl);
+    if (href) link.setAttribute("href", href);
+    else link.removeAttribute("href");
+  }
+  for (const picture of root.querySelectorAll("picture")) {
+    for (const source of picture.querySelectorAll("source")) {
+      const src = imageUrl(source, baseUrl);
+      if (!src) continue;
+      const image =
+        picture.querySelector("img") ||
+        picture.ownerDocument.createElement("img");
+      image.setAttribute("src", src);
+      if (!image.parentNode) picture.append(image);
+      break;
     }
   }
-  for (const node of selectAll(document, "img[src]")) {
-    const src = absoluteUrl(node.getAttribute("src"), baseUrl);
-    if (src) {
-      node.setAttribute("src", src);
-    }
+  for (const image of root.querySelectorAll("img")) {
+    const src = imageUrl(image, baseUrl);
+    if (src) image.setAttribute("src", src);
+    else image.removeAttribute("src");
   }
-}
-
-function isBlockTag(tag: string): boolean {
-  return [
-    "article",
-    "aside",
-    "blockquote",
-    "div",
-    "figcaption",
-    "figure",
-    "footer",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "header",
-    "li",
-    "main",
-    "p",
-    "section",
-    "table",
-    "ul",
-    "ol",
-  ].includes(tag);
 }

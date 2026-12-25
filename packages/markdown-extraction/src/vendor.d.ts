@@ -1,12 +1,8 @@
 declare module "turndown-plugin-gfm" {
-  type Plugin = (service: import("turndown").default) => void;
+  export type Plugin = (service: import("turndown").default) => void;
 
-  const turndownPluginGfm: {
-    gfm: Plugin;
-    tables: Plugin;
-    strikethrough: Plugin;
-    taskListItems: Plugin;
-  };
-
-  export = turndownPluginGfm;
+  export const gfm: Plugin;
+  export const tables: Plugin;
+  export const strikethrough: Plugin;
+  export const taskListItems: Plugin;
 }

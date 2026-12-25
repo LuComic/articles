@@ -56,6 +56,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--timeout", type=int, default=25)
     parser.add_argument("--delay", type=float, default=0.35)
+    parser.add_argument("--workers", type=int, default=4)
     parser.add_argument(
         "--max-routes-per-domain",
         type=int,
@@ -64,6 +65,11 @@ def parse_args() -> argparse.Namespace:
             "Limit candidate routes checked per domain. Omitted means no limit; "
             "use this to make source discovery substantially faster."
         ),
+    )
+    parser.add_argument(
+        "--task-sources-file",
+        default=None,
+        help="Optional Markdown source table (e.g. ../../TASK_SOURCES.md) to seed.",
     )
     parser.add_argument("--include-data-portal", action="store_true")
     parser.add_argument("--no-riha", action="store_true")
@@ -133,6 +139,8 @@ def main() -> int:
             command.extend(
                 ["--max-routes-per-domain", str(args.max_routes_per_domain)]
             )
+        if args.task_sources_file:
+            command.extend(["--task-sources-file", args.task_sources_file])
         if args.include_data_portal:
             command.append("--include-data-portal")
         if args.no_riha:
@@ -167,6 +175,8 @@ def main() -> int:
         str(args.timeout),
         "--delay",
         str(args.delay),
+        "--workers",
+        str(args.workers),
     ]
     if args.urls is not None:
         command.extend(["--limit", str(args.urls)])

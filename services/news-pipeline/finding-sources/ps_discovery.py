@@ -9,8 +9,8 @@ import re
 import secrets
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urljoin, urlparse
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 from ps_http import HttpClient
@@ -31,19 +31,40 @@ from ps_models import (
     SourceRecord,
 )
 from ps_parsing import (
+    ARTICLE_SECTIONS,
+    CATEGORY_SLUGS,
     access_method,
     base_url,
+    canonical_url,
     classify_route,
     content_signature,
     domain,
     extract_feed_items,
     extract_html_items,
+    is_feed_path,
+    is_homepage_path,
     keyword_hits,
+    looks_like_article_item,
     normalize_url,
     parse_page,
+    parse_sitemap_xml,
 )
 
-VALID_ROUTE_STATUSES = {200, 401, 403}
+RIHA_EXCLUDED_DOMAINS = {"webware.ee", "mnt.ee", "maaamet.ee", "riha.ee"}
+MAX_SITEMAP_CHILDREN = 3
+LOGIN_PATH = re.compile(
+    r"/(?:login|log-in|signin|sign-in|sso|auth|oauth2?|sisselogimine)(?:/|$)", re.I
+)
+LOGIN_GATE = re.compile(
+    r"^(?:logi(?:ge)? sisse|sisselogimine|login|log in|sign in|authentication required)\b"
+    r"|(?:palun logi(?:ge)? sisse|sisselogimine on nõutav|peate sisse logima|please (?:log|sign) in|login required)\b",
+    re.I,
+)
+PAYWALL_GATE = re.compile(
+    r"^(?:paywall|subscribers only|ainult tellijatele|tasuline sisu)\b"
+    r"|(?:subscribe to (?:read|continue)|lugemiseks telli|sisu on kättesaadav ainult tellijatele)\b",
+    re.I,
+)
 BAD_ROUTE_TERMS = (
     "kontakt",
     "contact",
@@ -66,6 +87,8 @@ class SourceDiscovery:
         self.orgs: Dict[str, OrganizationCandidate] = {}
         self.records: Dict[str, SourceRecord] = {}
         self.fallback_signatures: Dict[str, str] = {}
+        self.analyzed_domains: Set[str] = set()
+        self.sitemap_samples: dict[str, tuple[requests.Response, list[LatestItem]]] = {}
         self.generated_at = datetime.now(timezone.utc).isoformat()
         self.start_time = time.time()
 
@@ -90,8 +113,52 @@ class SourceDiscovery:
             old.parent = old.parent or org.parent
             old.email = old.email or org.email
             old.address = old.address or org.address
+            if org.rank is not None:
+                old.rank = max(old.rank, org.rank) if old.rank is not None else org.rank
         else:
             self.orgs[key] = org
+
+    def import_task_sources(self) -> None:
+        if not self.cfg.task_sources_file:
+            return
+        if not os.path.exists(self.cfg.task_sources_file):
+            logging.warning("Task sources file not found: %s", self.cfg.task_sources_file)
+            return
+        self.progress(f"Seeding ranked sources from {self.cfg.task_sources_file}...")
+        before = len(self.orgs)
+        md_link_re = re.compile(r"\[[^\]]*\]\((https?://[^)]+)\)", re.I)
+        raw_url_re = re.compile(r"https?://[^\s<>|)]+", re.I)
+        with open(self.cfg.task_sources_file, encoding="utf-8") as handle:
+            for line in handle:
+                if not line.lstrip().startswith("|"):
+                    continue
+                cells = [
+                    re.sub(r"\s+", " ", cell).strip()
+                    for cell in line.strip().strip("|").split("|")
+                ]
+                if len(cells) < 4 or not any("http" in c.lower() for c in cells):
+                    continue
+                name, links_cell, org_type, rank_cell = cells[:4]
+                links = md_link_re.findall(links_cell) or raw_url_re.findall(links_cell)
+                urls = {u for link in links if (u := normalize_url(link))}
+                if not urls:
+                    continue
+                try:
+                    rank = int(rank_cell)
+                except ValueError:
+                    rank = None
+                self.add_org(
+                    OrganizationCandidate(
+                        name=name,
+                        type=org_type,
+                        discovered_from={"curated_public_sector", "task_sources_markdown"},
+                        raw_urls=urls,
+                        rank=rank,
+                    )
+                )
+        self.progress(
+            f"Task sources import complete: added/updated {len(self.orgs) - before} organizations."
+        )
 
     def seed_core_sources(self) -> None:
         self.progress("Seeding curated Estonian public-sector sources...")
@@ -122,32 +189,55 @@ class SourceDiscovery:
                     found.add(url)
         return found
 
+    def riha_systems(self) -> Iterator[dict]:
+        url = "https://www.riha.ee/api/v1/systems"
+        processed = 0
+        for page in range(20):
+            response = self.http.get(url, params={"page": page, "size": 100})
+            if response is None or response.status_code >= 400:
+                logging.warning("RIHA unavailable on page %s", page)
+                return
+            try:
+                data = response.json()
+            except ValueError:
+                logging.warning("RIHA JSON parse failed on page %s", page)
+                return
+            if isinstance(data, list):
+                items = data
+            elif isinstance(data, dict):
+                items = data.get("content") or data.get("items") or data.get("systems")
+            else:
+                return
+            if not isinstance(items, list) or not items:
+                return
+            for item in items[: 500 - processed]:
+                if isinstance(item, dict):
+                    yield item
+            processed += len(items)
+            if processed >= 500 or isinstance(data, list) or data.get("last"):
+                return
+            metadata = data.get("page")
+            if not isinstance(metadata, dict):
+                metadata = data
+            try:
+                if "totalPages" in metadata:
+                    if page + 1 >= int(metadata["totalPages"]):
+                        return
+                elif "totalElements" in metadata:
+                    if processed >= int(metadata["totalElements"]):
+                        return
+                elif len(items) < int(metadata.get("size", 100)):
+                    return
+            except (TypeError, ValueError):
+                return
+
     def import_riha_systems(self) -> None:
         if not self.cfg.include_riha:
             self.progress("Skipping RIHA import (--no-include-riha).")
             return
         self.progress("Importing RIHA systems...")
         before = len(self.orgs)
-        url = "https://www.riha.ee/api/v1/systems"
-        response = self.http.get(url)
-        if not response or response.status_code >= 400:
-            logging.warning("RIHA unavailable")
-            return
-        try:
-            data = response.json()
-        except Exception:
-            logging.warning("RIHA JSON parse failed")
-            return
-        items = (
-            data.get("content")
-            or data.get("items")
-            or data.get("systems")
-            or (data if isinstance(data, list) else [])
-        )
-        if not isinstance(items, list):
-            return
-        self.progress(f"RIHA returned {len(items)} systems; processing up to 500...")
-        for item in items[:500]:
+        for item in self.riha_systems():
             name = (
                 item.get("name")
                 or item.get("short_name")
@@ -162,7 +252,17 @@ class SourceDiscovery:
             )
             if isinstance(owner, dict):
                 owner = owner.get("name")
-            urls = self.urls_in_obj(item)
+            urls = set()
+            for url in self.urls_in_obj(item):
+                host = domain(url)
+                if not host.endswith(".ee") or any(
+                    host == blocked or host.endswith("." + blocked)
+                    for blocked in RIHA_EXCLUDED_DOMAINS
+                ):
+                    continue
+                urls.add(url)
+            if not urls:
+                continue
             self.add_org(
                 OrganizationCandidate(
                     str(owner or name),
@@ -173,7 +273,7 @@ class SourceDiscovery:
                 )
             )
         self.progress(
-            f"RIHA import complete: added/updated {len(self.orgs) - before} organizations; total organizations: {len(self.orgs)}."
+            f"RIHA import complete: {len(self.orgs) - before} new organizations."
         )
 
     def import_e_business_register(self) -> None:
@@ -305,99 +405,80 @@ class SourceDiscovery:
         base = base_url(url)
         key = domain(base)
         if key in self.fallback_signatures:
-            return self.fallback_signatures[key]
-        random_path = f"/__source_discovery_missing_{secrets.token_hex(8)}__"
-        response = self.http.get(
-            urljoin(base, random_path), timeout=min(5, self.cfg.timeout)
-        )
-        if not response or response.status_code != 200 or not response.text:
-            self.fallback_signatures[key] = ""
+            return self.fallback_signatures[key] or None
+        probe = urljoin(base, f"/__source_discovery_missing_{secrets.token_hex(8)}__")
+        if not self.http.robots_allowed(probe):
             return None
-        text = response.text[:5000].lower()
-        if any(pattern in text for pattern in SOFT_404_PATTERNS):
-            self.fallback_signatures[key] = content_signature(text)
-            return self.fallback_signatures[key]
-        content_type = response.headers.get("content-type", "").lower()
-        self.fallback_signatures[key] = (
-            content_signature(text) if "text/html" in content_type else ""
-        )
-        return self.fallback_signatures[key] or None
+        response = self.http.get(probe, timeout=min(5, self.cfg.timeout))
+        signature = ""
+        if response is not None and response.status_code == 200 and response.text:
+            visible = parse_page(response.text).visible_text
+            if visible:
+                signature = content_signature(visible)
+        self.fallback_signatures[key] = signature
+        return signature or None
 
     def route_validity(
         self,
         route: RouteCandidate,
         response: Optional[requests.Response],
         text: str,
+        soft404_surface: Optional[str] = None,
+        redirected_to_home: bool = False,
     ) -> Tuple[bool, str]:
         if not route.robots_allowed:
             return False, "robots disallowed"
-        if route.http_status not in VALID_ROUTE_STATUSES:
-            return False, f"http status {route.http_status or 'missing'}"
-        if route.http_status in (401, 403):
-            return route.access_method == "api_restricted", "restricted non-api route"
-        content_type = (
-            response.headers.get("content-type", "").lower() if response else ""
-        )
-        if any(content_type.startswith(kind) for kind in INVALID_CONTENT_TYPES):
-            return False, f"unsupported content type {content_type}"
-        if any(pattern in text for pattern in SOFT_404_PATTERNS):
-            return False, "soft 404"
-        if route.access_method in {"rss", "atom"} and not route.latest_items:
-            return False, "feed had no items"
-        if route.access_method == "sitemap" and not (
-            "<urlset" in text[:1000] or "<sitemapindex" in text[:1000]
-        ):
-            return False, "sitemap endpoint returned non-sitemap content"
-        if route.access_method == "api_public" and "json" not in content_type:
-            return False, "api endpoint returned non-json content"
-        fallback = self.fallback_signature(route.url)
-        if fallback and content_signature(text) == fallback:
-            return False, "matches missing-page fallback"
         if route.login_required:
             return False, "login required"
         if route.paywall_detected:
             return False, "paywall detected"
-        if route.route_type in ARTICLE_ROUTE_TYPES and not self.is_archive_route(
-            route.url
-        ):
-            return False, "not an archive/feed route"
+        if route.http_status != 200:
+            return False, f"http status {route.http_status or 'missing'}"
+        content_type = (
+            response.headers.get("content-type", "").lower()
+            if response is not None
+            else ""
+        )
+        if any(content_type.startswith(kind) for kind in INVALID_CONTENT_TYPES):
+            return False, f"unsupported content type {content_type}"
+        if route.access_method == "html":
+            if redirected_to_home:
+                return False, "redirected to homepage"
+            check_text = (
+                soft404_surface if soft404_surface is not None else text
+            ).lower()
+            if any(pattern in check_text for pattern in SOFT_404_PATTERNS):
+                return False, "soft 404"
+            fallback = self.fallback_signature(route.url)
+            if fallback and content_signature(text) == fallback:
+                return False, "matches missing-page fallback"
+            if route.route_type in ARTICLE_ROUTE_TYPES and not self.is_archive_route(
+                route.url
+            ):
+                return False, "not an archive/feed route"
+        if route.access_method == "api_public" and "json" not in content_type:
+            return False, "api endpoint returned non-json content"
         if route.route_type in ARTICLE_ROUTE_TYPES and not route.latest_items:
             return False, "no latest article/update links found"
         return True, ""
 
     def is_archive_route(self, url: str) -> bool:
         parsed = urlparse(url)
-        path = parsed.path.lower().rstrip("/") or "/"
-        query = parsed.query.lower()
-        combined = f"{path}?{query}"
-        if any(term in combined for term in BAD_ROUTE_TERMS):
+        path = unquote(parsed.path).lower().rstrip("/")
+        query = unquote(parsed.query).lower()
+        parts = path.split("/")
+        if any(term in parts for term in BAD_ROUTE_TERMS):
             return False
-        if re.search(r"/(uudised|news|pressiteated|press)/[^/?#]{12,}$", path):
-            return False
-        archive_patterns = (
-            r"/uudised$",
-            r"/et/uudised$",
-            r"/ministeerium-uudised-ja-kontakt/uudised$",
-            r"/ministeerium-uudised-ja-kontakt/uudised/(pressiteated|koned|statistika|lobistidega-kohtumised)$",
-            r"/ministeerium-uudised-ja-kontakt/pressiteated$",
-            r"/uudised-ja-pressiinfo/uudised$",
-            r"/uudised-ja-pressiinfo/pressiteated$",
-            r"/pressiteated$",
-            r"/et/pressiteated$",
-            r"/news$",
-            r"/press$",
-            r"/teated$",
-            r"/teadaanded$",
-            r"/aktuaalne$",
-            r"/feed$",
-            r"/rss$",
-            r"/rss\.xml$",
-            r"/atom\.xml$",
-        )
-        if any(re.search(pattern, path) for pattern in archive_patterns):
+        if is_feed_path(url) or path.endswith("/avalik/uriotsing"):
             return True
-        return "type" in query and any(
-            term in query for term in ("uudis", "news", "press")
+        if parts[-1] in ARTICLE_SECTIONS or (
+            len(parts) >= 2
+            and parts[-2] in ARTICLE_SECTIONS
+            and parts[-1] in CATEGORY_SLUGS
+        ):
+            return True
+        return (path.endswith("/otsing") or "type" in query) and any(
+            term in query for term in ("uudis", "news", "press", "teated", "teadaanded")
         )
 
     def make_route(
@@ -411,38 +492,95 @@ class SourceDiscovery:
         normalized = normalize_url(url)
         if not normalized:
             return None
+        tags = source_tags or set()
         allowed = self.http.robots_allowed(normalized)
-        response = self.http.get(normalized) if allowed else None
-        text = (
-            response.text[:12000].lower()
-            if response is not None and response.text
-            else ""
-        )
-        status = response.status_code if response else None
+        sample = self.sitemap_samples.get(normalized)
+        response = None
+        if allowed:
+            response = sample[0] if sample else self.http.get(normalized)
+        status = response.status_code if response is not None else None
         method = access_method(normalized, status)
+        if sample or "sitemap_root" in tags:
+            method = "sitemap"
+        elif "homepage_feed" in tags or method in {"atom", "rss"}:
+            if (
+                response is not None
+                and "atom" in response.headers.get("Content-Type", "").lower()
+            ):
+                method = "atom"
+            elif method != "atom":
+                method = "rss"
+        route_type = classify_route(normalized, title, anchor_text)
+        if method in {"rss", "atom", "sitemap"}:
+            route_type = method
+
         latest_items: List[LatestItem] = []
-        if response and response.text and method in {"rss", "atom"}:
-            latest_items = extract_feed_items(response.text)
-        elif response and response.text and status == 200:
-            latest_items = extract_html_items(response.text, normalized)
+        text = ""
+        soft404_surface = ""
+        login_required = status in (401, 403)
+        paywall_detected = False
+        final_url = (
+            response.url if response is not None and response.url else normalized
+        )
+        redirected_to_home = False
+        export_url = normalized
+        if response is not None and response.url and response.url != normalized:
+            login_required |= bool(LOGIN_PATH.search(urlparse(final_url).path))
+            if is_homepage_path(final_url) and not is_homepage_path(normalized):
+                redirected_to_home = True
+            elif domain(final_url) == domain(normalized):
+                final_canonical = normalize_url(final_url)
+                if final_canonical:
+                    export_url = final_canonical
+        if response is not None and status == 200 and not login_required:
+            if method == "sitemap":
+                if sample:
+                    latest_items = sample[1]
+                else:
+                    latest_items, _ = self.sample_sitemap(export_url, response)
+            elif method in {"rss", "atom"}:
+                raw_feed = getattr(response, "content", None) or response.text
+                latest_items = extract_feed_items(raw_feed)
+            elif method == "html" and not redirected_to_home:
+                page = parse_page(response.text)
+                text = " ".join(page.visible_text.split())
+                latest_items = extract_html_items(page, final_url)
+                header_fields = (page.title, page.heading)
+                login_required = page.has_login_form or any(
+                    LOGIN_GATE.search(field) for field in header_fields
+                )
+                paywall_detected = any(
+                    PAYWALL_GATE.search(field) for field in header_fields
+                )
+                if not latest_items:
+                    login_required |= bool(LOGIN_GATE.search(page.main_text))
+                    paywall_detected |= bool(PAYWALL_GATE.search(page.main_text))
+                soft404_parts = [page.title, page.heading]
+                if not latest_items and len(page.main_text) < 600:
+                    soft404_parts.append(page.main_text)
+                soft404_surface = " ".join(part for part in soft404_parts if part)
         route = RouteCandidate(
-            url=normalized,
-            route_type=classify_route(normalized, title, anchor_text),
+            url=export_url,
+            route_type=route_type,
             access_method=method,
             http_status=status,
             robots_allowed=allowed,
             title=title[:200],
-            detected_keywords=keyword_hits(normalized, title, anchor_text, text[:3000]),
+            detected_keywords=keyword_hits(export_url, title, anchor_text, text[:3000]),
             latest_items=latest_items,
             last_checked_at=self.generated_at,
-            source_tags=source_tags or set(),
-            response_time=getattr(response, "elapsed_seconds", 0.0)
-            if response
-            else 0.0,
-            login_required=("login" in text or "logi sisse" in text),
-            paywall_detected=("paywall" in text),
+            source_tags=tags,
+            response_time=getattr(response, "elapsed_seconds", 0.0),
+            login_required=login_required,
+            paywall_detected=paywall_detected,
         )
-        route.valid, route.invalid_reason = self.route_validity(route, response, text)
+        route.valid, route.invalid_reason = self.route_validity(
+            route,
+            response,
+            text,
+            soft404_surface=soft404_surface,
+            redirected_to_home=redirected_to_home,
+        )
         route.quality_score, route.quality_reasons = self.score_route(route, org)
         return route
 
@@ -465,6 +603,9 @@ class SourceDiscovery:
         if urlparse(route.url).scheme == "https":
             score += 10
             reasons.append("HTTPS")
+        if route.access_method == "sitemap" and route.latest_items:
+            score += 20
+            reasons.append("news sitemap")
         if route.access_method in ("rss", "atom"):
             score += 30
             reasons.append("feed")
@@ -522,19 +663,84 @@ class SourceDiscovery:
                 found.append((normalized, text, {"homepage_link"}))
         return found
 
+    def sample_sitemap(
+        self,
+        root_url: str,
+        response: requests.Response,
+        children: Optional[Set[str]] = None,
+    ) -> tuple[list[LatestItem], list[str]]:
+        # Share the request budget across all roots and nested indexes on a site.
+        if children is None:
+            children = set()
+        articles: dict[str, str] = {}
+        archives: dict[str, None] = {}
+
+        def visit(url: str, document: str | bytes) -> None:
+            kind, entries = parse_sitemap_xml(document)
+            if kind == "sitemapindex":
+                # Prefer newer lastmod dates and, for ties, later pages.
+                for loc, _ in reversed(sorted(entries, key=lambda entry: entry[1])):
+                    if len(children) >= MAX_SITEMAP_CHILDREN:
+                        break
+                    child = canonical_url(loc, url)
+                    if (
+                        not child
+                        or child == root_url
+                        or child in children
+                        or not self.http.robots_allowed(child)
+                    ):
+                        continue
+                    children.add(child)
+                    result = self.http.get(child, timeout=min(8, self.cfg.timeout))
+                    if result is not None and result.status_code == 200:
+                        raw_child = getattr(result, "content", None) or result.text
+                        visit(child, raw_child)
+                return
+            for loc, modified in entries:
+                item = canonical_url(loc, url)
+                if not item:
+                    continue
+                if looks_like_article_item(item):
+                    articles[item] = max(modified, articles.get(item, ""))
+                elif self.is_archive_route(item):
+                    archives[item] = None
+
+        raw_root = getattr(response, "content", None) or response.text
+        visit(root_url, raw_root)
+        items = []
+        for url in sorted(articles, key=articles.__getitem__, reverse=True)[:8]:
+            slug = unquote(urlparse(url).path.rsplit("/", 1)[-1])
+            items.append(
+                LatestItem(
+                    slug.replace("-", " ")[:180],
+                    url,
+                    published_at="",
+                    modified_at=articles[url],
+                )
+            )
+        return items, list(archives)
+
     def sitemap_candidates(self, source_base: str) -> List[Tuple[str, str, Set[str]]]:
         found: List[Tuple[str, str, Set[str]]] = []
-        for path in SITEMAP_PATHS:
-            sitemap_url = urljoin(source_base, path)
-            response = self.http.get(sitemap_url, timeout=min(8, self.cfg.timeout))
-            if not response or response.status_code != 200:
+        self.sitemap_samples.clear()
+        children: Set[str] = set()
+        roots = [*SITEMAP_PATHS, *self.http.sitemap_urls(source_base)]
+        seen = set()
+        for path in roots:
+            url = canonical_url(path, source_base)
+            if not url or url in seen or not self.http.robots_allowed(url):
                 continue
-            text = response.text
-            for loc in re.findall(r"<loc>(.*?)</loc>", text, re.I)[:300]:
-                if any(keyword in loc.lower() for keyword in KEYWORDS):
-                    normalized = normalize_url(loc)
-                    if normalized:
-                        found.append((normalized, "sitemap match", {"sitemap"}))
+            seen.add(url)
+            response = self.http.get(url, timeout=min(8, self.cfg.timeout))
+            if response is None or response.status_code != 200:
+                continue
+            items, archives = self.sample_sitemap(url, response, children)
+            if items:
+                self.sitemap_samples[url] = response, items
+                found.append((url, "News sitemap", {"sitemap_root"}))
+            found.extend(
+                (archive, "sitemap match", {"sitemap"}) for archive in archives
+            )
         return found
 
     def fixed_path_candidates(
@@ -546,47 +752,49 @@ class SourceDiscovery:
         ]
 
     def candidate_routes(self, source_base: str) -> List[Tuple[str, str, Set[str]]]:
-        candidates = []
-        candidates.extend(self.homepage_candidates(source_base))
-        candidates.extend(self.sitemap_candidates(source_base))
-        candidates.extend(self.fixed_path_candidates(source_base))
-        seen = set()
-        unique = []
+        candidates = [
+            *self.sitemap_candidates(source_base),
+            *self.homepage_candidates(source_base),
+            *self.fixed_path_candidates(source_base),
+        ]
+        unique = {}
         for url, title, tags in candidates:
-            normalized = normalize_url(url)
-            if not normalized or normalized in seen:
+            normalized = canonical_url(url, source_base) or normalize_url(url)
+            if not normalized:
                 continue
-            seen.add(normalized)
-            unique.append((normalized, title, tags))
-        unique.sort(
-            key=lambda candidate: self.candidate_priority(candidate[0]), reverse=True
+            parsed = urlparse(normalized)
+            key = (domain(normalized), parsed.path, parsed.query)
+            previous = unique.get(key)
+            if previous:
+                previous[2].update(tags)
+                if normalized.startswith("https:") and previous[0].startswith("http:"):
+                    unique[key] = (normalized, previous[1], previous[2])
+                continue
+            unique[key] = (normalized, title, tags)
+        ranked = sorted(
+            unique.values(),
+            key=lambda candidate: self.candidate_priority(candidate[0], candidate[2]),
+            reverse=True,
         )
         if self.cfg.max_routes_per_domain > 0:
-            return unique[: self.cfg.max_routes_per_domain]
-        return unique
+            return ranked[: self.cfg.max_routes_per_domain]
+        return ranked
 
-    def candidate_priority(self, url: str) -> int:
-        parsed = urlparse(url)
-        path = parsed.path.lower().rstrip("/") or "/"
-        query = parsed.query.lower()
-        value = f"{path}?{query}"
-        score = 0
+    def candidate_priority(self, url: str, tags: Optional[Set[str]] = None) -> int:
+        if url in self.sitemap_samples:
+            return 150
+        if tags and "homepage_feed" in tags:
+            return 140
+        if is_feed_path(url):
+            return 130
         if self.is_archive_route(url):
-            score += 100
-        if any(feed in path for feed in ("/feed", "/rss", "/rss.xml", "/atom.xml")):
-            score += 30
-        if "type" in query and any(
-            term in query for term in ("uudis", "news", "press")
-        ):
-            score += 25
-        if any(term in value for term in BAD_ROUTE_TERMS):
-            score -= 100
-        if re.search(r"/(uudised|news|pressiteated|press)/[^/?#]{12,}$", path):
-            score -= 80
-        return score
+            return 125 if urlparse(url).query else 100
+        return 0
 
     def analyze_domain(self, org: OrganizationCandidate, source_base: str) -> None:
         source_domain = domain(source_base)
+        if source_domain in self.analyzed_domains:
+            return
         self.progress(f"Analyzing domain: {source_domain} ({org.name})")
         health = self.http.get(source_base, timeout=min(5, self.cfg.timeout))
         if not health:
@@ -594,7 +802,15 @@ class SourceDiscovery:
                 f"Skipping {source_domain}: domain did not respond or DNS failed."
             )
             return
-        record = self.records.get(source_domain) or SourceRecord(
+        canonical = normalize_url(health.url or source_base)
+        if not canonical:
+            return
+        source_base = base_url(canonical)
+        source_domain = domain(canonical)
+        if source_domain in self.analyzed_domains:
+            return
+        self.analyzed_domains.add(source_domain)
+        record = SourceRecord(
             organization=org,
             domain=source_domain,
             base_url=source_base,
@@ -608,10 +824,7 @@ class SourceDiscovery:
         self.progress(
             f"  Checking {len(candidates)} route candidates for {source_domain}..."
         )
-        seen = {route.url for route in record.routes}
         for index, (url, title, tags) in enumerate(candidates, 1):
-            if url in seen:
-                continue
             if index % 10 == 0:
                 self.progress(
                     f"  {source_domain}: checked {index}/{len(candidates)}; kept {len(record.routes)} routes..."
@@ -621,7 +834,6 @@ class SourceDiscovery:
             )
             if route and route.valid:
                 record.routes.append(route)
-                seen.add(url)
         if any(route.route_type in ARTICLE_ROUTE_TYPES for route in record.routes):
             self.records[source_domain] = record
         self.progress(f"Completed {source_domain}: kept {len(record.routes)} routes.")
@@ -631,46 +843,45 @@ class SourceDiscovery:
         self.progress(
             f"Resolving and analyzing domains (usable source limit {limit_label})..."
         )
+        # Imported systems may share an owner with a curated site. Defer those
+        # extra URLs too, so one ministry's systems cannot crowd out the others.
+        seeds = {self.key(name): url for name, url, _ in CURATED_PUBLIC_SECTOR_SOURCES}
+        candidates = []
+        for key, org in self.orgs.items():
+            curated = "curated_public_sector" in org.discovered_from
+            for raw_url in sorted(org.raw_urls):
+                normalized = normalize_url(raw_url)
+                if normalized:
+                    primary = curated and (key not in seeds or raw_url == seeds[key])
+                    candidates.append((primary, org.rank or 0, org, base_url(normalized)))
+
         seen_domains: Set[str] = set()
         analyzed_count = 0
         usable_count = 0
-        for org in list(self.orgs.values()):
-            for raw_url in sorted(org.raw_urls):
-                normalized = normalize_url(raw_url)
-                if not normalized:
-                    continue
-                source_base = base_url(normalized)
-                source_domain = domain(source_base)
-                if source_domain in seen_domains:
-                    continue
-                seen_domains.add(source_domain)
-                self.analyze_domain(org, source_base)
-                analyzed_count += 1
-                record = self.records.get(source_domain)
-                if record and self.article_routes(record):
-                    usable_count += 1
-                progress_total = (
-                    f"{usable_count}/{self.cfg.max_domains}"
-                    if self.cfg.max_domains > 0
-                    else str(usable_count)
-                )
+        for _, _, org, source_base in sorted(
+            candidates, key=lambda row: (not row[0], -row[1])
+        ):
+            if self.cfg.max_domains > 0 and usable_count >= self.cfg.max_domains:
                 self.progress(
-                    f"Domain progress: {analyzed_count} analyzed; "
-                    f"{progress_total} usable domains found."
+                    "Reached --max-domains usable source limit; stopping domain analysis."
                 )
-                if (
-                    self.cfg.max_domains > 0
-                    and usable_count >= self.cfg.max_domains
-                ):
-                    self.progress(
-                        "Reached --max-domains usable source limit; "
-                        "stopping domain analysis."
-                    )
-                    return
-        if self.cfg.max_domains > 0 and usable_count < self.cfg.max_domains:
+                return
+            source_domain = domain(source_base)
+            if source_domain in seen_domains or source_domain in self.analyzed_domains:
+                continue
+            seen_domains.add(source_domain)
+            self.analyze_domain(org, source_base)
+            analyzed_count += 1
+            record = self.records.get(source_domain)
+            if record and self.article_routes(record):
+                usable_count += 1
+            progress_total = (
+                f"{usable_count}/{self.cfg.max_domains}"
+                if self.cfg.max_domains > 0
+                else str(usable_count)
+            )
             self.progress(
-                f"Requested {self.cfg.max_domains} usable sources, but exhausted "
-                f"all candidate domains after finding {usable_count}."
+                f"Domain progress: {analyzed_count} analyzed; {progress_total} usable domains found."
             )
 
     def article_routes(self, record: SourceRecord) -> List[RouteCandidate]:
@@ -704,6 +915,11 @@ class SourceDiscovery:
                         "discovered_from": sorted(record.organization.discovered_from),
                     },
                     "confidence": record.confidence,
+                    **(
+                        {"rank": record.organization.rank}
+                        if record.organization.rank is not None
+                        else {}
+                    ),
                     "website": record.base_url,
                     "domain": record.domain,
                     "articles_news_routes": [
@@ -719,6 +935,11 @@ class SourceDiscovery:
                                     "title": item.title,
                                     "url": item.url,
                                     "published_at": item.published_at,
+                                    **(
+                                        {"modified_at": item.modified_at}
+                                        if item.modified_at
+                                        else {}
+                                    ),
                                 }
                                 for item in route.latest_items
                             ],
@@ -773,6 +994,7 @@ class SourceDiscovery:
         self.start_time = time.time()
         self.progress("Starting Estonian public-sector source discovery.")
         self.seed_core_sources()
+        self.import_task_sources()
         self.import_e_business_register()
         self.import_riha_systems()
         self.import_data_portal()

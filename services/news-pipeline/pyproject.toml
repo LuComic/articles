@@ -1,0 +1,12 @@
+[project]
+name = "news-pipeline"
+version = "0.2.0"
+description = "Estonian public-sector news source discovery and URL extraction service."
+requires-python = ">=3.11"
+dependencies = [
+    "beautifulsoup4>=4.15.0",
+    "certifi>=2026.11.20",
+    "feedparser>=6.0.14",
+    "lxml>=6.2.1",
+    "requests>=2.34.2",
+]

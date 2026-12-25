@@ -29,13 +29,46 @@ export function normalizeMarkdown(value: string): string {
 
 export function absoluteUrl(value: unknown, baseUrl: string): string | null {
   const raw = cleanText(value);
-  if (!raw) {
+  if (!raw || raw.startsWith("#")) {
     return null;
   }
   try {
-    return new URL(raw, baseUrl).toString();
+    const url = new URL(raw, baseUrl);
+    return ["http:", "https:"].includes(url.protocol) ? url.href : null;
   } catch {
     return null;
+  }
+}
+
+const TRACKING_PARAMS = new Set([
+  "fbclid",
+  "gclid",
+  "mc_cid",
+  "mc_eid",
+  "_ga",
+]);
+
+export function canonicalMatchUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (!["http:", "https:"].includes(parsed.protocol)) {
+      return url.split("#", 1)[0].replace(/\/+$/g, "");
+    }
+    const host = parsed.hostname.replace(/^www\./, "").toLowerCase();
+    const port = parsed.port ? `:${parsed.port}` : "";
+    const path = parsed.pathname.replace(/\/+$/g, "") || "/";
+    const params = Array.from(parsed.searchParams.entries())
+      .filter(([key]) => {
+        const lower = key.toLowerCase();
+        return !TRACKING_PARAMS.has(lower) && !lower.startsWith("utm_");
+      })
+      .sort(([aKey, aVal], [bKey, bVal]) =>
+        aKey === bKey ? aVal.localeCompare(bVal) : aKey.localeCompare(bKey),
+      );
+    const search = new URLSearchParams(params).toString();
+    return `https://${host}${port}${path}${search ? `?${search}` : ""}`;
+  } catch {
+    return url.split("#", 1)[0].replace(/\/+$/g, "");
   }
 }
 

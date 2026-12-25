@@ -1,2 +1,5 @@
-certifi>=2025.1
-requests>=2.31
+certifi>=2026.11.20
+requests>=2.34.2
+beautifulsoup4>=4.15.0
+lxml>=6.2.1
+feedparser>=6.0.14

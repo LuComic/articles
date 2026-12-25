@@ -1,69 +1,127 @@
-import { XMLParser } from "fast-xml-parser";
-import type { ToMarkdownOptions, UrlRow } from "../types.js";
-import { htmlToPlainText } from "./dom.js";
+import { XMLBuilder, XMLParser } from "fast-xml-parser";
+import type { FeedEntry, ToMarkdownOptions, UrlRow } from "../types.js";
+import { cleanBody, parseDocument, textOfElement } from "./dom.js";
 import { fetchUrl } from "./fetch.js";
 import type { Candidate } from "./types.js";
 import {
   absoluteUrl,
   asArray,
+  canonicalMatchUrl,
   cleanText,
-  getPath,
   objectValue,
   textValue,
   uniqueStrings,
 } from "./utils.js";
 
-type FeedEntry = {
-  url: string;
-  title: string;
-  bodyHtml: string;
-  isFull: boolean;
-  publishedAt: string | null;
-  author: string | null;
-  tags: string[];
-  feedUrl: string;
-};
+const xhtmlBuilder = new XMLBuilder({
+  ignoreAttributes: false,
+  attributeNamePrefix: "@_",
+  cdataPropName: "#cdata",
+  textNodeName: "#text",
+});
+
+export function feedUrlsForRow(row: UrlRow): string[] {
+  const urls: string[] = [];
+  if (Array.isArray(row.feed_urls)) {
+    for (const candidate of row.feed_urls) {
+      const cleaned = cleanText(candidate);
+      if (cleaned) urls.push(cleaned);
+    }
+  }
+  const routeUrl = cleanText(row.route_url);
+  if (
+    routeUrl &&
+    (row.route_type === "rss" ||
+      row.route_type === "atom" ||
+      /(rss|feed|atom)/i.test(routeUrl))
+  ) {
+    urls.push(routeUrl);
+  }
+  return uniqueStrings(urls);
+}
 
 export function isFeedBacked(row: UrlRow): boolean {
-  const routeUrl = cleanText(row.route_url);
-  return (
-    row.route_type === "rss" ||
-    row.route_type === "atom" ||
-    /(rss|feed|atom)/i.test(routeUrl)
-  );
+  return feedUrlsForRow(row).length > 0;
 }
 
 export async function feedExtract(
   row: UrlRow,
   options: ToMarkdownOptions,
 ): Promise<Candidate> {
-  const feedUrl = cleanText(row.route_url);
-  if (!feedUrl) {
+  const feedUrls = feedUrlsForRow(row);
+  if (!feedUrls.length) {
     throw new Error("No feed route_url found for URL row");
   }
-  const fetched = await fetchUrl(feedUrl, options);
-  const entries = feedEntries(fetched.text, fetched.finalUrl);
-  const target = normalizeMatchUrl(row.url);
-  const entry = entries.find(
-    (candidate) => normalizeMatchUrl(candidate.url) === target,
-  );
-  if (!entry) {
-    throw new Error("No matching RSS/Atom entry found for article URL");
+  const target = canonicalMatchUrl(row.url);
+  let lastError: unknown;
+  for (const feedUrl of feedUrls) {
+    try {
+      let pending = options.feedCache?.get(feedUrl);
+      if (!pending) {
+        pending = fetchUrl(feedUrl, options).then((fetched) =>
+          feedEntries(fetched.text, fetched.finalUrl),
+        );
+        options.feedCache?.set(feedUrl, pending);
+      }
+      const entries = await pending;
+      const entry = entries.find(
+        (candidate) => canonicalMatchUrl(candidate.url) === target,
+      );
+      if (!entry) continue;
+      const body = cleanBody(
+        parseDocument(entry.bodyHtml, entry.feedUrl).body,
+        entry.feedUrl,
+      );
+      const bodyText = textOfElement(body);
+      return {
+        title: entry.title,
+        lead: entry.isFull ? null : bodyText.slice(0, 280),
+        body,
+        author: entry.author,
+        publishedAt: entry.publishedAt,
+        tags: entry.tags,
+        extractionMethod: "feed_based_full_content",
+        extractionConfidence:
+          entry.isFull && bodyText.length > 800 ? "high" : "low",
+        feedContentKind: entry.isFull ? "full" : "summary",
+      };
+    } catch (error) {
+      lastError = error;
+    }
   }
-  const bodyText = htmlToPlainText(entry.bodyHtml, entry.feedUrl);
-  return {
-    title: entry.title,
-    lead: entry.isFull ? null : bodyText.slice(0, 280),
-    bodyHtml: entry.bodyHtml,
-    bodyText,
-    author: entry.author,
-    publishedAt: entry.publishedAt,
-    tags: entry.tags,
-    links: [entry.feedUrl],
-    extractionMethod: "feed_based_full_content",
-    extractionConfidence:
-      entry.isFull && bodyText.length > 800 ? "high" : "low",
-  };
+  if (lastError) {
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+  throw new Error("No matching RSS/Atom entry found for article URL");
+}
+
+function localKey(obj: Record<string, unknown>, ...names: string[]): unknown {
+  for (const name of names) {
+    if (obj[name] !== undefined) return obj[name];
+  }
+  const lowered = new Set(names.map((n) => n.toLowerCase()));
+  for (const [key, value] of Object.entries(obj)) {
+    if (key.startsWith("@_")) continue;
+    const local = key.includes(":") ? key.split(":").at(-1)! : key;
+    if (lowered.has(local.toLowerCase())) return value;
+  }
+  return undefined;
+}
+
+function serializeContent(value: unknown): string {
+  const plain = textValue(value);
+  if (plain) return plain;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "";
+  const obj = objectValue(value);
+  const childEntries = Object.entries(obj).filter(
+    ([key]) => !key.startsWith("@_"),
+  );
+  if (!childEntries.length) return "";
+  try {
+    return xhtmlBuilder.build(Object.fromEntries(childEntries));
+  } catch {
+    return "";
+  }
 }
 
 function feedEntries(xmlText: string, feedUrl: string): FeedEntry[] {
@@ -75,11 +133,14 @@ function feedEntries(xmlText: string, feedUrl: string): FeedEntry[] {
     trimValues: true,
   });
   const parsed = parser.parse(xmlText) as Record<string, unknown>;
+  const rssNode = objectValue(localKey(parsed, "rss"));
+  const channelNode = objectValue(localKey(rssNode, "channel"));
+  const rdfNode = objectValue(localKey(parsed, "RDF"));
   const rssItems = asArray(
-    getPath(parsed, ["rss", "channel", "item"]) ||
-      getPath(parsed, ["rdf:RDF", "item"]),
+    localKey(channelNode, "item") || localKey(rdfNode, "item"),
   );
-  const atomEntries = asArray(getPath(parsed, ["feed", "entry"]));
+  const feedNode = objectValue(localKey(parsed, "feed"));
+  const atomEntries = asArray(localKey(feedNode, "entry"));
 
   return [
     ...rssItems.map((item) => rssEntry(item, feedUrl)),
@@ -89,24 +150,29 @@ function feedEntries(xmlText: string, feedUrl: string): FeedEntry[] {
 
 function rssEntry(value: unknown, feedUrl: string): FeedEntry {
   const item = objectValue(value);
-  const content = textValue(item["content:encoded"]);
-  const summary = textValue(item.description);
+  const content = serializeContent(
+    item["content:encoded"] ?? localKey(item, "encoded"),
+  );
+  const summary = serializeContent(localKey(item, "description"));
   const bodyHtml = content || summary;
   return {
-    url: absoluteUrl(textValue(item.link), feedUrl) || "",
-    title: textValue(item.title),
+    url: absoluteUrl(textValue(localKey(item, "link")), feedUrl) || "",
+    title: textValue(localKey(item, "title")),
     bodyHtml,
-    isFull: Boolean(content && content.length > summary.length),
-    publishedAt: textValue(item.pubDate) || null,
-    author: textValue(item["dc:creator"]) || textValue(item.author) || null,
-    tags: categoriesFrom(item.category),
+    isFull: Boolean(content && content.length >= summary.length),
+    publishedAt: textValue(localKey(item, "pubDate", "date")) || null,
+    author:
+      textValue(item["dc:creator"]) ||
+      textValue(localKey(item, "creator", "author")) ||
+      null,
+    tags: categoriesFrom(localKey(item, "category")),
     feedUrl,
   };
 }
 
 function atomEntry(value: unknown, feedUrl: string): FeedEntry {
   const entry = objectValue(value);
-  const links = asArray(entry.link);
+  const links = asArray(localKey(entry, "link"));
   const alternate = links.find((link) => {
     const obj = objectValue(link);
     return !obj["@_rel"] || obj["@_rel"] === "alternate";
@@ -114,24 +180,25 @@ function atomEntry(value: unknown, feedUrl: string): FeedEntry {
   const linkObject = objectValue(alternate || links[0]);
   const link =
     textValue(alternate || links[0]) || cleanText(linkObject["@_href"]);
-  const content = textValue(entry.content);
-  const summary = textValue(entry.summary);
+  const content = serializeContent(localKey(entry, "content"));
+  const summary = serializeContent(localKey(entry, "summary"));
   const bodyHtml = content || summary;
+  const authorNode = localKey(entry, "author");
   return {
     url: absoluteUrl(link, feedUrl) || "",
-    title: textValue(entry.title),
+    title: textValue(localKey(entry, "title")),
     bodyHtml,
-    isFull: Boolean(content && content.length > summary.length),
+    isFull: Boolean(content && content.length >= summary.length),
     publishedAt:
-      textValue(entry.published) ||
-      textValue(entry.updated) ||
-      textValue(entry["dc:date"]) ||
+      textValue(localKey(entry, "published")) ||
+      textValue(localKey(entry, "updated")) ||
+      textValue(localKey(entry, "date")) ||
       null,
     author:
-      textValue(getPath(entry, ["author", "name"])) ||
-      textValue(entry.author) ||
+      textValue(localKey(objectValue(authorNode), "name")) ||
+      textValue(authorNode) ||
       null,
-    tags: categoriesFrom(entry.category),
+    tags: categoriesFrom(localKey(entry, "category")),
     feedUrl,
   };
 }
@@ -145,8 +212,4 @@ function categoriesFrom(value: unknown): string[] {
       })
       .filter((tag): tag is string => Boolean(tag)),
   );
-}
-
-function normalizeMatchUrl(url: string): string {
-  return url.split("#", 1)[0].replace(/\/+$/g, "");
 }

@@ -6,12 +6,37 @@ export interface UrlRow {
   source_name?: string | null;
   route_url?: string | null;
   route_type?: string | null;
+  feed_urls?: string[] | null;
   discovered_title?: string | null;
   discovered_published_at?: string | null;
+  discovered_modified_at?: string | null;
+  discovered_language?: string | null;
+  discovery_method?: string | null;
   [key: string]: unknown;
 }
 
+export interface CandidateEvaluation {
+  method: string;
+  status: "valid" | "rejected" | "error";
+  score: number | null;
+  content_length_chars: number;
+  confidence: ExtractionConfidence | null;
+  selected: boolean;
+  error: string | null;
+}
+
 export type UrlInput = string | URL | UrlRow;
+
+export type FeedEntry = {
+  url: string;
+  title: string;
+  bodyHtml: string;
+  isFull: boolean;
+  publishedAt: string | null;
+  author: string | null;
+  tags: string[];
+  feedUrl: string;
+};
 
 export interface ToMarkdownOptions {
   timeoutMs?: number;
@@ -22,6 +47,10 @@ export interface ToMarkdownOptions {
   fetch?: typeof fetch;
   includeFrontmatter?: boolean;
   minBodyChars?: number;
+  minHighConfidenceBodyChars?: number;
+  feedCache?: Map<string, Promise<FeedEntry[]>>;
+  hostCooldowns?: Map<string, number>;
+  perDomainDelayMs?: number;
   allowShortFeedBodyChars?: number;
 }
 
@@ -47,6 +76,8 @@ export interface ArticleRecord {
   paragraph_count: number;
   retrieved_at: string;
   fallback_chain?: string[];
+  candidate_evaluations?: CandidateEvaluation[];
+  feed_content_kind?: "full" | "summary";
   combined_extraction_method?: string;
 }
 

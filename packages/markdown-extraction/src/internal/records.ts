@@ -7,7 +7,8 @@ import type {
   ToMarkdownOptions,
   UrlRow,
 } from "../types.js";
-import { composeBodyMarkdown, htmlToPlainText } from "./dom.js";
+import { bodyMedia, composeBodyMarkdown, textOfElement } from "./dom.js";
+import { normalizeDate } from "./metadata.js";
 import type { Candidate } from "./types.js";
 import {
   cleanText,
@@ -15,7 +16,6 @@ import {
   markdownYamlValue,
   nowIso,
   occurrences,
-  paragraphText,
   uniqueStrings,
 } from "./utils.js";
 
@@ -36,29 +36,25 @@ export function articleRecord(
   row: UrlRow,
   finalUrl: string,
   candidate: Candidate,
-): ArticleRecord {
+) {
   const title =
     cleanText(candidate.title) || cleanText(row.discovered_title) || null;
   const lead = cleanText(candidate.lead) || null;
-  const bodyText = paragraphText(
-    candidate.bodyText || htmlToPlainText(candidate.bodyHtml || "", finalUrl),
+  const bodyText = textOfElement(candidate.body);
+  const bodyMarkdown = composeBodyMarkdown(
+    title,
+    lead,
+    candidate.body,
+    bodyText,
   );
-  const bodyMarkdown =
-    candidate.bodyMarkdown ||
-    composeBodyMarkdown(
-      title,
-      lead,
-      candidate.bodyHtml || null,
-      bodyText,
-      finalUrl,
-    );
+  const media = bodyMedia(candidate.body);
   const paragraphs = bodyText.split(/\n{2,}/).filter((part) => part.trim());
   const sourceDomain =
     cleanText(row.source_domain) ||
     domainFromUrl(finalUrl) ||
     domainFromUrl(row.url);
 
-  return {
+  const record: ArticleRecord = {
     url: row.url,
     final_url: finalUrl !== row.url ? finalUrl : null,
     source_domain: sourceDomain,
@@ -69,36 +65,77 @@ export function articleRecord(
     body_markdown: bodyMarkdown,
     author: cleanText(candidate.author) || null,
     published_at:
-      cleanText(candidate.publishedAt) ||
-      cleanText(row.discovered_published_at) ||
-      null,
-    modified_at: cleanText(candidate.modifiedAt) || null,
+      normalizeDate(candidate.publishedAt) ||
+      normalizeDate(row.discovered_published_at),
+    modified_at:
+      normalizeDate(candidate.modifiedAt) ||
+      normalizeDate(row.discovered_modified_at),
     tags: uniqueStrings(candidate.tags || []),
-    language: cleanText(candidate.language) || "et",
-    images: uniqueStrings(candidate.images || []),
-    links: uniqueStrings(candidate.links || []),
+    language:
+      cleanText(candidate.language) ||
+      cleanText(row.discovered_language) ||
+      "et",
+    images: uniqueStrings([...(candidate.images || []), ...media.images]),
+    links: media.links,
     extraction_method: candidate.extractionMethod,
     extraction_confidence: candidate.extractionConfidence,
+    ...(candidate.feedContentKind
+      ? { feed_content_kind: candidate.feedContentKind }
+      : {}),
     content_length_chars: bodyText.length,
     paragraph_count: paragraphs.length,
     retrieved_at: nowIso(),
   };
+  return { record, linkDensity: media.linkDensity };
+}
+
+export function isSoft404(value: string): boolean {
+  const label = cleanText(value).replace(
+    /^(?:error\s+)?404(?:\s*[-–—:|]\s*|\s+|$)/i,
+    "",
+  );
+  return (
+    /^(?:lehekülge ei leitud|lehte ei leitud|page not found|not found)(?:$|[\s.!|:–—-])/i.test(
+      label,
+    ) || /^(?:error\s+)?404$/i.test(cleanText(value))
+  );
+}
+
+export function isSoft404Title(value: string): boolean {
+  return value.split(/\s*[|–—]\s*|\s+-\s+/).some(isSoft404);
+}
+
+export function candidateScore(
+  record: ArticleRecord,
+  linkDensity: number,
+): number {
+  // Repeated navigation and lists of links should not outweigh additional prose.
+  const paragraphs = uniqueStrings(record.body_text.split(/\n{2,}/));
+  const uniqueLength = paragraphs.join(" ").length;
+  const proseLength =
+    (0.9 * uniqueLength + 0.1 * record.content_length_chars) *
+    (1 - linkDensity);
+  const structured = paragraphs.filter(
+    (paragraph) => paragraph.length >= 60,
+  ).length;
+  // Reader-mode excerpts often repeat the first paragraph verbatim.
+  const distinctLead =
+    record.lead && !cleanText(record.body_text).includes(record.lead);
+  const metadata = [
+    record.author,
+    record.published_at,
+    distinctLead,
+    record.tags.length,
+  ].filter(Boolean).length;
+  return proseLength + Math.min(structured, 20) * 20 + metadata * 5;
 }
 
 export function acceptRecord(
   record: ArticleRecord,
   options: ToMarkdownOptions,
+  linkDensity: number,
 ): [boolean, string | null] {
-  const problem = validationError(record, options);
-  if (
-    problem === "body_too_short" &&
-    record.extraction_method === "feed_based_full_content" &&
-    record.extraction_confidence === "low" &&
-    record.body_text.length >=
-      (options.allowShortFeedBodyChars ?? DEFAULT_SHORT_FEED_CHARS)
-  ) {
-    return [true, null];
-  }
+  const problem = validationError(record, options, linkDensity);
   return [problem === null, problem];
 }
 
@@ -110,6 +147,7 @@ export function recordToMarkdown(record: ArticleRecord): string {
     url: record.url,
     final_url: record.final_url,
     published_at: record.published_at,
+    modified_at: record.modified_at,
     author: record.author,
     language: record.language,
     tags: record.tags,
@@ -164,6 +202,7 @@ export function errorRecord(
 function validationError(
   record: ArticleRecord,
   options: ToMarkdownOptions,
+  linkDensity: number,
 ): string | null {
   if (!record.url) {
     return "missing_url";
@@ -175,10 +214,27 @@ function validationError(
     return "empty_body";
   }
   if (
-    record.body_text.length < (options.minBodyChars ?? DEFAULT_MIN_BODY_CHARS)
+    isSoft404Title(record.title) ||
+    (record.body_text.length < 600 && isSoft404(record.body_text))
   ) {
-    return "body_too_short";
+    return "soft_404";
   }
+  if (linkDensity >= 0.6 && record.links.length >= 3) {
+    return "high_link_density";
+  }
+  let minimum = options.minBodyChars ?? DEFAULT_MIN_BODY_CHARS;
+  if (record.extraction_confidence === "high") {
+    minimum = options.minHighConfidenceBodyChars ?? options.minBodyChars ?? 140;
+  } else if (
+    record.extraction_method === "feed_based_full_content" &&
+    record.extraction_confidence === "low"
+  ) {
+    minimum = Math.min(
+      minimum,
+      options.allowShortFeedBodyChars ?? DEFAULT_SHORT_FEED_CHARS,
+    );
+  }
+  if (record.body_text.length < minimum) return "body_too_short";
   const lowered = record.body_text.toLowerCase();
   const boilerplateHits = BOILERPLATE_PHRASES.reduce(
     (count, phrase) => count + occurrences(lowered, phrase),

@@ -26,12 +26,16 @@ def parse_args() -> Config:
         "--max-routes-per-domain",
         type=int,
         default=0,
-        help="Maximum routes per domain; 0 means no limit.",
+        help="Maximum candidate routes checked per domain; 0 means no limit.",
     )
     parser.add_argument("--timeout", type=int, default=15)
     parser.add_argument("--contact-email", default="contact@example.com")
     parser.add_argument("--e-business-register-file")
     parser.add_argument("--e-business-register-url")
+    parser.add_argument(
+        "--task-sources-file",
+        help="Optional Markdown source table (e.g. TASK_SOURCES.md) to seed.",
+    )
     parser.add_argument("--include-data-portal", action="store_true")
     parser.add_argument(
         "--include-riha", action=argparse.BooleanOptionalAction, default=True

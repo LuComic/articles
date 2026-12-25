@@ -16,7 +16,14 @@ BAD_DOMAINS = (
     "youtu.be",
 )
 
-ARTICLE_ROUTE_TYPES = {"news", "press_releases", "public_notices", "rss", "atom"}
+ARTICLE_ROUTE_TYPES = {
+    "news",
+    "press_releases",
+    "public_notices",
+    "rss",
+    "atom",
+    "sitemap",
+}
 
 KEYWORDS = [
     "uudised",
@@ -27,6 +34,8 @@ KEYWORDS = [
     "teadaanded",
     "ametlikud teadaanded",
     "aktuaalne",
+    "artiklid",
+    "uriotsing",
     "meediale",
     "kommunikatsioon",
     "dokumendid",
@@ -74,6 +83,20 @@ INVALID_CONTENT_TYPES = (
 KNOWN_PATHS = [
     "/uudised",
     "/et/uudised",
+    "/et/uudised-ja-kontakt/uudised",
+    "/uudised-ja-kontakt/uudised",
+    "/uudised-ja-teated",
+    "/et/uudised-ja-teated",
+    "/meedia/uudised",
+    "/et/meedia/uudised",
+    "/et/aktuaalne",
+    "/et/teated",
+    "/et/uudised/pressiteated",
+    "/uudised/pressiteated",
+    "/artiklid",
+    "/otsing?type=Uudis",
+    "/otsing?filters%5Btype%5D=Uudis",
+    "/avalik/uriotsing",
     "/ministeerium-uudised-ja-kontakt/uudised",
     "/ministeerium-uudised-ja-kontakt/uudised/pressiteated",
     "/ministeerium-uudised-ja-kontakt/uudised/koned",
@@ -96,6 +119,9 @@ KNOWN_PATHS = [
     "/feed",
     "/rss",
     "/rss.xml",
+    "/et/rss.xml",
+    "/uudised/rss",
+    "/rss/uudised",
     "/atom.xml",
 ]
 
@@ -124,9 +150,53 @@ CURATED_PUBLIC_SECTOR_SOURCES = [
     ("Transpordiamet", "https://www.transpordiamet.ee", "agency"),
     ("Statistikaamet", "https://www.stat.ee", "agency"),
     ("Keskkonnaamet", "https://www.keskkonnaamet.ee", "agency"),
-    ("Maa-amet", "https://www.maaamet.ee", "agency"),
+    ("Maa- ja Ruumiamet", "https://maaruum.ee", "agency"),
     ("Tarbijakaitse ja Tehnilise Järelevalve Amet", "https://www.ttja.ee", "agency"),
     ("Konkurentsiamet", "https://www.konkurentsiamet.ee", "agency"),
+    ("Riigikogu", "https://www.riigikogu.ee", "parliament"),
+    ("Vabariigi President", "https://president.ee", "president"),
+    ("Õiguskantsler", "https://www.oiguskantsler.ee", "constitutional"),
+    ("Riigikontroll", "https://www.riigikontroll.ee", "constitutional"),
+    ("Riigikohus", "https://www.riigikohus.ee", "judiciary"),
+    ("Eesti Kohtud", "https://www.kohus.ee", "judiciary"),
+    ("Prokuratuur", "https://www.prokuratuur.ee", "agency"),
+    ("Eesti Pank", "https://www.eestipank.ee", "central_bank"),
+    ("Valimised", "https://www.valimised.ee", "elections"),
+    ("Eesti Rahvusringhääling", "https://www.err.ee", "public_broadcaster"),
+    ("Kaitsevägi", "https://mil.ee", "agency"),
+    ("Kaitseliit", "https://www.kaitseliit.ee", "agency"),
+    ("Kaitsepolitseiamet", "https://kapo.ee", "agency"),
+    ("Ravimiamet", "https://www.ravimiamet.ee", "agency"),
+    ("Põllumajandus- ja Toiduamet", "https://pta.agri.ee", "agency"),
+    (
+        "Põllumajanduse Registrite ja Informatsiooni Amet",
+        "https://www.pria.ee",
+        "agency",
+    ),
+    ("Sotsiaalkindlustusamet", "https://sotsiaalkindlustusamet.ee", "agency"),
+    ("Eesti Töötukassa", "https://www.tootukassa.ee", "agency"),
+    ("Tervisekassa", "https://tervisekassa.ee", "agency"),
+    ("Tööinspektsioon", "https://www.ti.ee", "agency"),
+    ("Andmekaitse Inspektsioon", "https://www.aki.ee", "agency"),
+    ("Muinsuskaitseamet", "https://www.muinsuskaitseamet.ee", "agency"),
+    ("Haridus- ja Noorteamet", "https://harno.ee", "agency"),
+    ("Riigimetsa Majandamise Keskus", "https://rmk.ee", "agency"),
+    ("Keskkonnainvesteeringute Keskus", "https://kik.ee", "agency"),
+    ("Finantsinspektsioon", "https://www.fi.ee", "agency"),
+    ("Rahapesu Andmebüroo", "https://rahapesu.ee", "agency"),
+    ("Tallinn", "https://www.tallinn.ee", "municipality"),
+    ("Tartu", "https://www.tartu.ee", "municipality"),
+    ("Pärnu", "https://parnu.ee", "municipality"),
+    ("Narva", "https://www.narva.ee", "municipality"),
+    ("Viljandi", "https://www.viljandi.ee", "municipality"),
+    ("Rakvere", "https://rakvere.ee", "municipality"),
+    ("Saaremaa vald", "https://www.saaremaavald.ee", "municipality"),
+    ("Viimsi vald", "https://www.viimsivald.ee", "municipality"),
+    ("Rae vald", "https://www.rae.ee", "municipality"),
+    ("Tartu Ülikool", "https://ut.ee", "university"),
+    ("Tallinna Tehnikaülikool", "https://taltech.ee", "university"),
+    ("Tallinna Ülikool", "https://www.tlu.ee", "university"),
+    ("Eesti Maaülikool", "https://www.emu.ee", "university"),
     ("Ametlikud Teadaanded", "https://www.ametlikudteadaanded.ee", "public_notices"),
     ("Riigihangete register", "https://riigihanked.riik.ee", "procurement"),
 ]
@@ -141,6 +211,7 @@ class Config:
     contact_email: str = "contact@example.com"
     e_business_register_file: Optional[str] = None
     e_business_register_url: Optional[str] = None
+    task_sources_file: Optional[str] = None
     include_data_portal: bool = False
     include_riha: bool = True
     verbose: bool = False
@@ -157,6 +228,7 @@ class OrganizationCandidate:
     raw_urls: Set[str] = field(default_factory=set)
     email: Optional[str] = None
     address: Optional[str] = None
+    rank: Optional[int] = None
 
 
 @dataclass
@@ -164,6 +236,7 @@ class LatestItem:
     title: str
     url: str
     published_at: str = ""
+    modified_at: str = ""
 
 
 @dataclass
