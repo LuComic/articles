@@ -1,0 +1,21 @@
+{
+  "name": "@news/article-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc -p tsconfig.json --noEmit",
+    "sync": "bun run src/index.ts sync",
+    "extract": "bun run src/index.ts extract",
+    "loop": "bun run src/index.ts loop"
+  },
+  "dependencies": {
+    "@news/db": "workspace:*",
+    "@news/markdown-extraction": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^6.0.3"
+  }
+}

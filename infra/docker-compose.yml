@@ -1,0 +1,94 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-news}
+      POSTGRES_USER: ${POSTGRES_USER:-news}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-news}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-news} -d ${POSTGRES_DB:-news}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  pipeline:
+    build:
+      context: ..
+      dockerfile: infra/docker/pipeline.Dockerfile
+    restart: unless-stopped
+    environment:
+      PIPELINE_SHARED_DIR: /data/pipeline
+      PIPELINE_URLS_INTERVAL_SEC: ${PIPELINE_URLS_INTERVAL_SEC:-900}
+      PIPELINE_SOURCES_INTERVAL_SEC: ${PIPELINE_SOURCES_INTERVAL_SEC:-604800}
+    volumes:
+      - pipeline_data:/data/pipeline
+
+  worker:
+    build:
+      context: ..
+      dockerfile: infra/docker/worker.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-news}:${POSTGRES_PASSWORD:-news}@db:5432/${POSTGRES_DB:-news}
+      AUTO_MIGRATE: ${AUTO_MIGRATE:-true}
+      SOURCES_JSON_PATH: /data/pipeline/public_sector_sources.json
+      URLS_JSON_PATH: /data/pipeline/news_urls.json
+      EXTRACT_INTERVAL_MS: ${EXTRACT_INTERVAL_MS:-300000}
+      EXTRACT_BATCH_SIZE: ${EXTRACT_BATCH_SIZE:-20}
+      EXTRACT_CONCURRENCY: ${EXTRACT_CONCURRENCY:-4}
+      EXTRACT_PER_DOMAIN_DELAY_MS: ${EXTRACT_PER_DOMAIN_DELAY_MS:-350}
+      EXTRACT_TIMEOUT_MS: ${EXTRACT_TIMEOUT_MS:-15000}
+      EXTRACT_MAX_ATTEMPTS: ${EXTRACT_MAX_ATTEMPTS:-5}
+    volumes:
+      - pipeline_data:/data/pipeline:ro
+
+  web:
+    build:
+      context: ..
+      dockerfile: infra/docker/web.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-news}:${POSTGRES_PASSWORD:-news}@db:5432/${POSTGRES_DB:-news}
+      DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-10}
+      PORT: 3000
+      ORIGIN: ${ORIGIN:-http://localhost:3000}
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  proxy:
+    image: caddy:2-alpine
+    profiles: ["prod"]
+    restart: unless-stopped
+    depends_on:
+      - web
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  pipeline_data:
+  caddy_data:
+  caddy_config:

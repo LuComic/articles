@@ -12,6 +12,14 @@
   "scripts": {
     "dev": "bun run --cwd apps/users dev",
     "dev:users": "bun run --cwd apps/users dev",
+    "build:users": "bun run --cwd apps/users build",
+    "check:users": "bun run --cwd apps/users check",
+    "db:migrate": "bun run --cwd packages/db migrate",
+    "check:db": "bun run --cwd packages/db check",
+    "worker:sync": "bun run --cwd services/article-worker sync",
+    "worker:extract": "bun run --cwd services/article-worker extract",
+    "worker:loop": "bun run --cwd services/article-worker loop",
+    "check:worker": "bun run --cwd services/article-worker check",
     "pipeline": "uv run --project services/news-pipeline python services/news-pipeline/run_pipeline.py",
     "pipeline:urls": "uv run --project services/news-pipeline python services/news-pipeline/run_pipeline.py --skip-source-finding",
     "pipeline:sources": "uv run --project services/news-pipeline python services/news-pipeline/run_pipeline.py --sources-only",
@@ -19,10 +27,17 @@
     "pipeline:check": "uv run --project services/news-pipeline python services/news-pipeline/run_pipeline.py --check",
     "test:pipeline": "uv run --project services/news-pipeline python -m unittest discover -s services/news-pipeline/tests -v",
     "check:markdown": "bun run --cwd packages/markdown-extraction check",
-    "test:markdown": "bun run --cwd packages/markdown-extraction test"
+    "test:markdown": "bun run --cwd packages/markdown-extraction test",
+    "docker:up": "docker compose -f infra/docker-compose.yml up -d --build",
+    "docker:down": "docker compose -f infra/docker-compose.yml down"
   },
   "workspaces": [
     "apps/*",
-    "packages/*"
-  ]
+    "packages/*",
+    "services/article-worker"
+  ],
+  "dependencies": {
+    "@neon/config": "^1.20.0",
+    "@neon/env": "^2.2.1"
+  }
 }

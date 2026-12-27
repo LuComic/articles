@@ -3,7 +3,7 @@
 	"version": "0.0.1",
 	"scripts": {
 		"dev": "vite dev",
-		"build": "vite build && npm run prepack",
+		"build": "vite build",
 		"preview": "vite preview",
 		"prepare": "svelte-kit sync || echo ''",
 		"prepack": "svelte-kit sync && svelte-package && publint",
@@ -36,13 +36,12 @@
 	},
 	"dependencies": {
 		"@fontsource-variable/libre-franklin": "^5.3.1",
-		"@news/markdown-extraction": "workspace:*",
-		"jsdom": "31.3.0"
+		"@news/db": "workspace:*"
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",
 		"@playwright/test": "^1.66.1",
-		"@sveltejs/adapter-auto": "^10.0.0",
+		"@sveltejs/adapter-node": "^6.0.0",
 		"@sveltejs/kit": "^3.7.0",
 		"@sveltejs/package": "^4.0.1",
 		"@sveltejs/vite-plugin-svelte": "^7.4.0",

@@ -1,16 +1,16 @@
-import adapter from '@sveltejs/adapter-auto';
+import adapter from '@sveltejs/adapter-node';
 import tailwindcss from '@tailwindcss/vite';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vite';
 
 export default defineConfig({
-	ssr: {
-		external: ['jsdom']
-	},
+	envDir: '../..',
 	plugins: [
 		tailwindcss(),
 		sveltekit({
-			adapter: adapter(),
+			adapter: adapter({
+				out: 'build'
+			}),
 			alias: {
 				$lib: 'src/lib'
 			},
