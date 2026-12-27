@@ -1,22 +1,41 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import AbstractBanner from './AbstractBanner.svelte';
 	import { TOPIC_DEFINITIONS } from '$lib/topics.js';
-
-	let { topicCounts }: { topicCounts?: Record<string, number> } = $props();
+	import ArticleImage from './ArticleImage.svelte';
+	let {
+		topicCounts = {},
+		compact = false
+	}: { topicCounts?: Record<string, number>; compact?: boolean } = $props();
 </script>
 
-<h1 class="display-font my-6 text-4xl md:text-5xl">Teemad</h1>
-<ul class="grid gap-x-6 gap-y-8 sm:grid-cols-2 lg:grid-cols-3">
+<ul class="grid grid-cols-2 gap-(--gap) md:grid-cols-3 {compact ? 'lg:grid-cols-6' : ''}">
 	{#each TOPIC_DEFINITIONS as topic (topic.slug)}
-		<li class="border-b border-(--line)">
-			<a
-				href={resolve(`/topics?topic=${topic.slug}`)}
-				class="block rounded-sm transition-colors hover:bg-(--hover-gray)"
-			>
-				<AbstractBanner topic={topic.label} />
-				<p class="px-2 pt-3 text-(--muted)">{topic.description}</p>
-				<p class="px-2 pt-2 pb-4 text-sm font-medium">{topicCounts?.[topic.slug] ?? 0} artiklit</p>
+		<li>
+			<a href={resolve(`/topics?topic=${topic.slug}`)} class="group block">
+				<div
+					class="relative isolate overflow-hidden rounded-xl {compact
+						? 'aspect-[1.4]'
+						: 'aspect-[1.7]'}"
+				>
+					<ArticleImage
+						url={null}
+						topic={topic.slug}
+						class="absolute inset-0 -z-10 transition duration-300 group-hover:scale-110"
+					/>
+					<h2
+						class="absolute inset-x-0 bottom-0 bg-linear-to-t from-black/75 pt-8 pb-3 text-center font-semibold tracking-tight sm:pb-4 {compact
+							? 'text-lg'
+							: 'text-lg sm:text-2xl'}"
+					>
+						{topic.label}
+					</h2>
+				</div>
+				{#if !compact}
+					<p class="mt-4 text-sm leading-relaxed text-slate-300 sm:text-base">
+						{topic.description}
+					</p>
+					<p class="mt-2 mb-4 text-sm text-(--muted)">{topicCounts[topic.slug] ?? 0} artiklit</p>
+				{/if}
 			</a>
 		</li>
 	{/each}

@@ -36,6 +36,7 @@
 	},
 	"dependencies": {
 		"@fontsource-variable/libre-franklin": "^5.3.1",
+		"@lucide/svelte": "^1.96.0",
 		"@news/db": "workspace:*"
 	},
 	"devDependencies": {

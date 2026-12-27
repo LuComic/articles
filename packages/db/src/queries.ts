@@ -38,32 +38,41 @@ function asStringArray(value: unknown): string[] {
 	return [];
 }
 
-function mapArticleRow(row: Record<string, unknown>): ArticleDbRow {
-	const entities = (row.entities ?? {}) as Record<string, unknown>;
+function mapCardRow(row: Record<string, unknown>) {
 	return {
 		id: Number(row.id),
-		url_id: row.url_id === null || row.url_id === undefined ? null : Number(row.url_id),
-		source_id: row.source_id === null || row.source_id === undefined ? null : Number(row.source_id),
 		slug: String(row.slug),
 		url: String(row.url),
 		final_url: row.final_url ? String(row.final_url) : null,
 		source_domain: String(row.source_domain),
 		source_name: String(row.source_name),
 		title: String(row.title),
-		lead: row.lead ? String(row.lead) : null,
 		summary: String(row.summary),
+		image_url: row.image_url ? String(row.image_url) : null,
+		topic_slug: String(row.topic_slug),
+		topic_label: String(row.topic_label),
+		read_minutes: Number(row.read_minutes ?? 1),
+		published_at: row.published_at ? new Date(String(row.published_at)).toISOString() : null,
+		ai_summary: row.ai_summary ? String(row.ai_summary) : null,
+		keywords: asStringArray(row.keywords),
+		cluster_id: row.cluster_id ? String(row.cluster_id) : null
+	};
+}
+
+function mapArticleRow(row: Record<string, unknown>): ArticleDbRow {
+	const entities = (row.entities ?? {}) as Record<string, unknown>;
+	return {
+		...mapCardRow(row),
+		url_id: row.url_id === null || row.url_id === undefined ? null : Number(row.url_id),
+		source_id: row.source_id === null || row.source_id === undefined ? null : Number(row.source_id),
+		lead: row.lead ? String(row.lead) : null,
 		author: row.author ? String(row.author) : null,
 		body_text: String(row.body_text),
 		body_markdown: String(row.body_markdown),
 		tags: asStringArray(row.tags),
 		language: row.language ? String(row.language) : null,
 		images: asStringArray(row.images),
-		image_url: row.image_url ? String(row.image_url) : null,
 		links: asStringArray(row.links),
-		topic_slug: String(row.topic_slug),
-		topic_label: String(row.topic_label),
-		read_minutes: Number(row.read_minutes ?? 1),
-		published_at: row.published_at ? new Date(String(row.published_at)).toISOString() : null,
 		modified_at: row.modified_at ? new Date(String(row.modified_at)).toISOString() : null,
 		retrieved_at: row.retrieved_at
 			? new Date(String(row.retrieved_at)).toISOString()
@@ -71,8 +80,6 @@ function mapArticleRow(row: Record<string, unknown>): ArticleDbRow {
 		extraction_method: row.extraction_method ? String(row.extraction_method) : null,
 		extraction_confidence: row.extraction_confidence ? String(row.extraction_confidence) : null,
 		content_hash: row.content_hash ? String(row.content_hash) : null,
-		ai_summary: row.ai_summary ? String(row.ai_summary) : null,
-		keywords: asStringArray(row.keywords),
 		entities: {
 			organizations: asStringArray(entities.organizations),
 			people: asStringArray(entities.people),
@@ -83,7 +90,6 @@ function mapArticleRow(row: Record<string, unknown>): ArticleDbRow {
 		enrichment_attempts: Number(row.enrichment_attempts),
 		enrichment_error: row.enrichment_error == null ? null : String(row.enrichment_error),
 		enrichment_model: row.enrichment_model == null ? null : String(row.enrichment_model),
-		cluster_id: row.cluster_id ? String(row.cluster_id) : null,
 		created_at: new Date(String(row.created_at)).toISOString(),
 		updated_at: new Date(String(row.updated_at)).toISOString()
 	};
@@ -181,7 +187,8 @@ export async function getTopicCountsFromDb(): Promise<Record<string, number>> {
 
 export async function listArticlesByTopicFromDb(
 	topicSlug: string,
-	limit = 40
+	limit = 40,
+	offset = 0
 ): Promise<ArticleDbRow[]> {
 	const sql = getSql();
 	const rows = await sql`
@@ -190,14 +197,15 @@ export async function listArticlesByTopicFromDb(
 		FROM articles a
 		WHERE topic_slug = ${topicSlug}
 		ORDER BY published_at DESC NULLS LAST, id DESC
-		LIMIT ${limit}
+		LIMIT ${limit} OFFSET ${offset}
 	`;
 	return rows.map((row) => mapArticleRow(row));
 }
 
 export async function searchArticlesFromDb(
 	query: string,
-	limit = 30
+	limit = 30,
+	offset = 0
 ): Promise<{ results: ArticleDbRow[]; totalArticles: number }> {
 	const sql = getSql();
 	const [countRow] = await sql<{ count: string }[]>`
@@ -219,8 +227,10 @@ export async function searchArticlesFromDb(
 			OR title ILIKE ${likePattern}
 			OR source_name ILIKE ${likePattern}
 			OR summary ILIKE ${likePattern}
+			OR ${trimmed} = ANY(a.keywords || a.tags)
+			OR a.entities::text ILIKE ${likePattern}
 		ORDER BY rank DESC, published_at DESC NULLS LAST, id DESC
-		LIMIT ${limit}
+		LIMIT ${limit} OFFSET ${offset}
 	`;
 
 	return {
@@ -676,6 +686,53 @@ export async function listClusterDeduplicatedRecentArticles(limit = 30): Promise
 	return rows.map(mapArticleRow);
 }
 
+// Card collections never render the full article body, media gallery or enrichment logs.
+function cardColumns() {
+	const sql = getSql();
+	return sql`
+		a.id, a.slug, a.url, a.final_url, a.source_domain, a.source_name, a.title,
+		a.summary, a.image_url, a.topic_slug, a.topic_label, a.read_minutes,
+		a.published_at, a.ai_summary, a.keywords, a.cluster_id
+	`;
+}
+
+export async function listRecentCards(
+	limit: number,
+	{ summariesOnly = false, offset = 0, topic = null }: {
+		summariesOnly?: boolean;
+		offset?: number;
+		topic?: string | null;
+	} = {}
+) {
+	const sql = getSql();
+	const rows = await sql`
+		SELECT ${cardColumns()} FROM articles a
+		WHERE (a.published_at IS NULL OR a.published_at <= now())
+			AND (${!summariesOnly} OR NULLIF(btrim(a.ai_summary), '') IS NOT NULL)
+			AND (${topic}::text IS NULL OR a.topic_slug = ${topic})
+			AND (a.cluster_id IS NULL OR a.id = (
+				SELECT b.id FROM articles b WHERE b.cluster_id = a.cluster_id
+				AND (b.published_at IS NULL OR b.published_at <= now())
+				AND (${!summariesOnly} OR NULLIF(btrim(b.ai_summary), '') IS NOT NULL)
+				AND (${topic}::text IS NULL OR b.topic_slug = ${topic})
+				ORDER BY b.published_at DESC NULLS LAST, b.id DESC LIMIT 1
+			))
+		ORDER BY a.published_at DESC NULLS LAST, a.id DESC LIMIT ${limit} OFFSET ${offset}
+	`;
+	return rows.map(mapCardRow);
+}
+
+export async function listBookmarkedCards(userId: string) {
+	const sql = getSql();
+	const rows = await sql`
+		SELECT ${cardColumns()} FROM articles a JOIN (
+			SELECT article_id, max(created_at) AS saved_at FROM user_events
+			WHERE user_id = ${userId} AND event_type = 'bookmark' GROUP BY article_id
+		) saved ON saved.article_id = a.id ORDER BY saved.saved_at DESC, a.id DESC
+	`;
+	return rows.map(mapCardRow);
+}
+
 // Profiles and personalization
 
 function profileColumns() {
@@ -781,7 +838,7 @@ export async function getPersonalizedFeedFromDb(
 	const rows = await sql`
 		SELECT ${articleColumns()}, 1 - (a.embedding <=> p.interest_embedding) AS semantic_similarity
 		FROM articles a JOIN user_profiles p ON p.user_id = ${userId}
-		WHERE COALESCE(a.published_at, a.created_at) >= now() - interval '14 days'
+		WHERE COALESCE(a.published_at, a.created_at) BETWEEN now() - interval '14 days' AND now()
 			AND NOT EXISTS (
 				SELECT 1 FROM user_events e WHERE e.user_id = p.user_id
 					AND e.article_id = a.id AND e.event_type = 'dismiss'

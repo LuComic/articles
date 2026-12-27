@@ -1,76 +1,39 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import ArticleImage from '$lib/components/ArticleImage.svelte';
+	import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal';
+	import Spotlight from '$lib/components/Spotlight.svelte';
+	import Shelf from '$lib/components/Shelf.svelte';
+	import TopicList from '$lib/components/TopicList.svelte';
 	import type { PageProps } from './$types.js';
-
 	let { data }: PageProps = $props();
 </script>
 
-<svelte:head><title>Uudiste ülevaade</title></svelte:head>
+<svelte:head><title>Ülevaade – Eesti avaliku sektori uudised</title></svelte:head>
 
-<header class="border-b border-(--line) py-7">
-	<h1 class="display-font max-w-4xl text-4xl md:text-5xl">
-		Avaliku sektori aktuaalsed ja usaldusväärsed uudised käeulatuses.
-	</h1>
-	<p class="mt-3 text-sm text-(--muted)">{data.totalArticles} artiklit</p>
-</header>
-
-{#if data.lead}
-	<div class="grid gap-7 py-7 lg:grid-cols-[minmax(0,1fr)_minmax(14rem,25%)]">
-		<section
-			aria-label="Hiljutised uudised"
-			class="grid content-start gap-x-5 gap-y-6 sm:grid-cols-2 lg:grid-cols-4"
-		>
-			<article class="border-b border-(--line) pb-5 sm:col-span-2 lg:row-span-2">
-				<a href={resolve('/article/[slug]', { slug: data.lead.slug })} class="group block">
-					<ArticleImage
-						url={data.lead.imageUrl}
-						topic={data.lead.topic}
-						class="mb-3 aspect-[1.18]"
-						eager
-					/>
-					<span class="topic-tag">{data.lead.topic}</span>
-					<h2 class="display-font mt-2 mb-3 text-3xl group-hover:underline md:text-4xl">
-						{data.lead.title}
-					</h2>
+{#if data.featured.length}
+	<Spotlight items={data.featured} />
+	<div class="shell relative space-y-12 lg:space-y-14">
+		<Shelf title="Värsked uudised" items={data.latest} path="/latest" />
+		<Shelf title="AI ülevaade" items={data.briefing} path="/ai" ai />
+		<section>
+			<div class="mb-5 flex items-center justify-between gap-3">
+				<h2 class="section-title">Sirvi teemade kaupa</h2>
+				<a
+					href={resolve('/for-you')}
+					class="inline-flex shrink-0 items-center gap-2 py-2 text-sm text-(--muted) hover:text-white"
+				>
+					<SlidersHorizontal size={16} />Vali huvid
 				</a>
-				<p class="text-(--muted)">{data.lead.summary}</p>
-				<p class="mt-3 text-sm text-(--muted)">
-					{data.lead.sourceName} · {data.lead.publishedLabel}
-				</p>
-			</article>
-
-			{#each data.latest as item (item.slug)}
-				<article class="border-b border-(--line) pb-5">
-					<a href={resolve('/article/[slug]', { slug: item.slug })} class="group block">
-						<ArticleImage url={item.imageUrl} topic={item.topic} class="mb-3 aspect-square" />
-						<span class="topic-tag">{item.topic}</span>
-						<h2 class="display-font mt-2 text-lg group-hover:underline">{item.title}</h2>
-					</a>
-					<p class="mt-2 text-sm text-(--muted)">
-						{item.sourceName} · {item.readMinutes} min lugemist
-					</p>
-				</article>
-			{/each}
+			</div>
+			<TopicList topicCounts={data.topicCounts} compact />
 		</section>
-
-		{#if data.moreNews.length}
-			<aside class="border-(--line) lg:border-l lg:pl-6">
-				<h2 class="display-font text-2xl">Veel uudiseid</h2>
-				{#each data.moreNews as item (item.slug)}
-					<article class="border-b border-(--line) py-4">
-						<a
-							class="display-font block text-lg hover:underline"
-							href={resolve('/article/[slug]', { slug: item.slug })}
-						>
-							{item.title}
-						</a>
-						<p class="mt-1 text-sm text-(--muted)">{item.sourceName}</p>
-					</article>
-				{/each}
-			</aside>
-		{/if}
+		{#each data.sections as { topic, items } (topic.slug)}
+			<Shelf title={topic.label} {items} path={`/topics?topic=${topic.slug}`} />
+		{/each}
 	</div>
 {:else}
-	<p class="py-7 text-(--muted)">Uudiseid pole veel saadaval.</p>
+	<div class="page mt-28">
+		<h1 class="page-title">Uudiste ülevaade</h1>
+		<p class="mt-4 text-(--muted)">Uudiseid pole veel saadaval.</p>
+	</div>
 {/if}

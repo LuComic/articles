@@ -10,7 +10,7 @@ import {
 	getTotalArticleCount,
 	isDatabaseConfigured,
 	listArticlesByTopicFromDb,
-	listClusterDeduplicatedRecentArticles,
+	listRecentCards,
 	searchArticlesFromDb
 } from '@news/db';
 import {
@@ -23,7 +23,7 @@ import {
 	type NewsCard,
 	type PersonalizedNewsCard
 } from '$lib/newsDashboard.js';
-import { getTopicBySlug, type TopicDefinition } from '$lib/topics.js';
+import { getTopicBySlug } from '$lib/topics.js';
 
 function dbNotConfiguredError(): DashboardError {
 	return {
@@ -37,13 +37,13 @@ export async function getDashboard(): Promise<DashboardData> {
 	}
 
 	const [rows, topicCounts, totalArticles, latestRun] = await Promise.all([
-		listClusterDeduplicatedRecentArticles(24),
+		listRecentCards(72),
 		getTopicCountsFromDb(),
 		getTotalArticleCount(),
 		getLatestCrawlRun('extract')
 	]);
 
-	const articles = rows.map(fromDbArticle);
+	const articles = rows.map(toNewsCard);
 	const fetchedAt = latestRun?.finished_at ?? latestRun?.started_at ?? new Date().toISOString();
 	const errors: DashboardError[] = latestRun?.error_summary
 		? [{ message: latestRun.error_summary }]
@@ -64,66 +64,50 @@ export async function getArticleBySlug(slug: string): Promise<NewsArticle | null
 export async function getRelatedArticles(article: NewsArticle, limit = 4): Promise<NewsCard[]> {
 	if (!isDatabaseConfigured()) return [];
 	const rows = await getRelatedArticlesFromDb(article.slug, article.topicSlug, limit);
-	return rows.map((row) => toNewsCard(fromDbArticle(row)));
+	return rows.map(toNewsCard);
 }
 
-export async function getTopicFeed(topicSlug: string | null): Promise<{
-	topic: TopicDefinition | null;
-	articles: NewsCard[];
-	topicCounts: Record<string, number>;
-	errors: DashboardError[];
-}> {
-	const topic = getTopicBySlug(topicSlug);
+const pageSize = 24;
+function pagination(url: URL) {
+	const page = Math.max(1, Math.min(10000, Math.trunc(Number(url.searchParams.get('page')) || 1)));
+	return { page, offset: (page - 1) * pageSize };
+}
 
-	if (!isDatabaseConfigured()) {
-		return {
-			topic,
-			articles: [],
-			topicCounts: {},
-			errors: [dbNotConfiguredError()]
-		};
-	}
-
+export async function getTopicFeed(url: URL) {
+	const topic = getTopicBySlug(url.searchParams.get('topic'));
+	const { page, offset } = pagination(url);
 	const [topicCounts, rows] = await Promise.all([
-		getTopicCountsFromDb(),
-		topic ? listArticlesByTopicFromDb(topic.slug, 40) : Promise.resolve([])
+		isDatabaseConfigured() ? getTopicCountsFromDb() : ({} as Record<string, number>),
+		isDatabaseConfigured() && topic ? listArticlesByTopicFromDb(topic.slug, pageSize, offset) : []
 	]);
-
 	return {
 		topic,
-		articles: rows.map((row) => toNewsCard(fromDbArticle(row))),
+		page,
+		articles: rows.map(toNewsCard),
 		topicCounts,
-		errors: []
+		hasNext: !!topic && offset + pageSize < topicCounts[topic.slug]
 	};
 }
 
-export async function searchNews(query: string): Promise<{
-	query: string;
-	results: NewsCard[];
-	totalArticles: number;
-}> {
-	const trimmed = query.trim();
-
-	if (!isDatabaseConfigured()) {
-		return {
-			query: trimmed,
-			results: [],
-			totalArticles: 0
-		};
-	}
-
-	const { results, totalArticles } = await searchArticlesFromDb(trimmed, 30);
+export async function searchNews(url: URL) {
+	const query = url.searchParams.get('q')?.trim() ?? '';
+	const { page, offset } = pagination(url);
+	const { results, totalArticles } = isDatabaseConfigured()
+		? await searchArticlesFromDb(query, pageSize + 1, offset)
+		: { results: [], totalArticles: 0 };
 	return {
-		query: trimmed,
-		results: results.map((row) => toNewsCard(fromDbArticle(row))),
-		totalArticles
+		query,
+		page,
+		hasNext: results.length > pageSize,
+		totalArticles,
+		results: results.slice(0, pageSize).map(toNewsCard)
 	};
 }
 
 export async function getClusterSiblings(article: NewsArticle, limit = 5): Promise<NewsCard[]> {
 	if (!isDatabaseConfigured() || !article.clusterId) return [];
 	const rows = await getClusterSiblingsFromDb(article.slug, article.clusterId, limit);
-	return rows.map((row) => toNewsCard(fromDbArticle(row)));
+	return rows.map(toNewsCard);
 }
 
 export function publicProfile(profile?: UserProfileRow) {
@@ -142,10 +126,28 @@ export async function getPersonalizedFeed(userId: string, limit = 20) {
 	]);
 	const saved = new Set(bookmarkedIds);
 	const items: PersonalizedNewsCard[] = feed.items.map(({ article, score, reasons }) => ({
-		...toNewsCard(fromDbArticle(article)),
+		...toNewsCard(article),
 		score,
 		reasons,
 		bookmarked: saved.has(article.id)
 	}));
 	return { profile: publicProfile(feed.profile), items, bookmarkedIds };
+}
+
+export async function getCollection(url: URL, summariesOnly: boolean) {
+	const topic = getTopicBySlug(url.searchParams.get('topic'));
+	const { page, offset } = pagination(url);
+	const rows = isDatabaseConfigured()
+		? await listRecentCards(pageSize + 1, {
+				summariesOnly,
+				topic: topic?.slug,
+				offset
+			})
+		: [];
+	return {
+		page,
+		topic,
+		hasNext: rows.length > pageSize,
+		items: rows.slice(0, pageSize).map(toNewsCard)
+	};
 }

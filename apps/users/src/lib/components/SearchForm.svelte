@@ -1,29 +1,26 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	let { query, label }: { query: string; label: string } = $props();
+	import Search from '@lucide/svelte/icons/search';
+	let { query }: { query: string } = $props();
 </script>
 
 <form
 	action={resolve('/search')}
 	method="GET"
 	role="search"
-	aria-label={label}
-	class="flex min-w-0 gap-2"
+	aria-label="Uudiste otsing"
+	class="flex max-w-3xl items-center gap-3 rounded-full bg-(--hover-gray) p-2 pl-5 focus-within:ring-2 focus-within:ring-(--accent)"
 >
+	<Search size={21} class="text-(--muted)" />
 	{#key query}
 		<input
 			type="search"
 			name="q"
 			value={query}
 			aria-label="Otsi uudiseid"
-			class="min-w-0 flex-1 rounded-sm border border-(--line) px-3 py-2 text-base"
-			placeholder="Otsi uudiseid"
+			class="min-w-0 flex-1 text-base outline-none focus-visible:outline-none"
+			placeholder="Märksõna, teema või allikas"
 		/>
 	{/key}
-	<button
-		class="rounded-sm bg-(--ink) px-4 py-2 text-sm font-medium text-(--paper) transition-colors hover:bg-(--muted)"
-		type="submit"
-	>
-		Otsi
-	</button>
+	<button class="btn primary min-h-11 px-5" type="submit">Otsi</button>
 </form>

@@ -201,7 +201,7 @@ function parseDestination(input: string, openParenIndex: number): ParsedDestinat
 	while (i < input.length && /\s/.test(input[i])) i += 1;
 	if (i >= input.length) return null;
 
-	let url = '';
+	let url: string;
 	if (input[i] === '<') {
 		i += 1;
 		const start = i;
