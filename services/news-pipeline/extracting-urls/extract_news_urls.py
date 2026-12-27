@@ -23,6 +23,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import feedparser
 import requests
+from urllib3.util import Timeout
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -120,6 +121,23 @@ def retry_after(value: str) -> float:
         return 0.0
 
 
+class RouteDeadlineExceeded(requests.Timeout):
+    pass
+
+
+@dataclass
+class RouteBudget:
+    deadline: float
+    attempts: int = 0
+    status: int | None = None
+
+    def remaining(self, wait: float = 0) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= wait:
+            raise RouteDeadlineExceeded("Route deadline exceeded or insufficient time to retry")
+        return remaining
+
+
 class HttpClient:
     """One session per worker, with shared pacing and cooldowns for each domain."""
 
@@ -139,7 +157,7 @@ class HttpClient:
                 self.locks[domain] = lock
             return lock
 
-    def _wait(self, url: str) -> None:
+    def _wait(self, url: str, budget: RouteBudget) -> None:
         domain = source_base_domain(url)
         with self._lock_for(domain):
             now = time.monotonic()
@@ -149,6 +167,7 @@ class HttpClient:
             )
             wait = next_allowed - now
             if wait > 0:
+                budget.remaining(wait)
                 time.sleep(wait)
             self.last_hit[domain] = time.monotonic()
             if self.retry_at.get(domain, float("-inf")) <= next_allowed:
@@ -163,7 +182,7 @@ class HttpClient:
             if target > self.retry_at.get(domain, 0.0):
                 self.retry_at[domain] = target
 
-    def _get(self, url: str, timeout: int) -> requests.Response:
+    def _get(self, url: str, timeout: float, budget: RouteBudget) -> requests.Response:
         if not hasattr(self.local, "session"):
             self.local.session = requests.Session()
             self.local.session.headers.update(
@@ -173,10 +192,15 @@ class HttpClient:
                 }
             )
         for attempt in range(3):
-            self._wait(url)
+            self._wait(url, budget)
+            request_timeout = Timeout(total=min(timeout, budget.remaining()))
             backoff = 2.0**attempt
             try:
-                response = self.local.session.get(url, timeout=timeout, allow_redirects=False)
+                budget.attempts += 1
+                budget.status = None
+                response = self.local.session.get(
+                    url, timeout=request_timeout, allow_redirects=False
+                )
             except (
                 requests.Timeout,
                 requests.ConnectionError,
@@ -186,6 +210,7 @@ class HttpClient:
                 if attempt == 2:
                     raise
             else:
+                budget.status = response.status_code
                 if response.status_code not in RETRY_STATUSES or attempt == 2:
                     if response.status_code in RETRY_STATUSES:
                         ra_delay = retry_after(response.headers.get("Retry-After", ""))
@@ -197,6 +222,7 @@ class HttpClient:
                 backoff = min(MAX_RETRY_AFTER, max(backoff, ra_delay))
                 if ra_delay > 0:
                     self._record_cooldown(url, ra_delay)
+            budget.remaining(backoff)
             time.sleep(backoff)
             # Clear this worker's own cooldown after sleeping it so _wait doesn't double-sleep.
             domain = source_base_domain(url)
@@ -205,10 +231,14 @@ class HttpClient:
                     self.retry_at.pop(domain, None)
         raise AssertionError("unreachable")
 
-    def fetch(self, url: str, timeout: int = 25) -> tuple[str, str, str]:
+    def fetch(
+        self, url: str, timeout: float = 25, *, budget: RouteBudget | None = None
+    ) -> tuple[str, str, str]:
+        if budget is None:
+            budget = RouteBudget(time.monotonic() + timeout)
         # Pace redirect hops as well as retries, including www aliases.
         for _ in range(11):
-            response = self._get(url, timeout)
+            response = self._get(url, timeout, budget)
             if not response.is_redirect:
                 content_type = response.headers.get("Content-Type", "")
                 return response.url, content_type, decode_body(response.content, content_type)
@@ -267,7 +297,7 @@ def parse_feed(xml_text: str, route_url: str) -> Iterable[dict[str, str]]:
         entries = []
     for link, title, published in entries or feed_fallback(body):
         url = normalize_url(link, route_url)
-        if url and looks_like_article(url, feed=True):
+        if url and looks_like_article(url, title, feed=True):
             yield {"url": url, "title": clean_text(title), "published_at": clean_text(published)}
 
 
@@ -519,6 +549,7 @@ def discover_route(
     max_sitemaps_per_route: int = 20,
     max_urls_per_route: int = 500,
     client: HttpClient | None = None,
+    route_timeout: int = 35,
 ) -> Iterable[dict[str, Any]]:
     route_domain = source_base_domain(ctx.route_url)
     route_kinds = {ctx.route_type, ctx.route.get("access_method")}
@@ -552,6 +583,8 @@ def discover_route(
         merge_row(rows, row)
 
     get = client.fetch if client else fetch
+    started = time.monotonic()
+    budget = RouteBudget(started + route_timeout)
     pending = deque([(ctx.route_url, "primary")])
     if not is_sitemap and not is_feed:
         pending.extend((url, "probe") for url in vportal_api_candidates(ctx.route_url))
@@ -573,8 +606,12 @@ def discover_route(
                 continue
             maps_left -= 1
         visited.add(key)
+        budget.status = None
         try:
-            final_url, content_type, body = get(candidate, timeout=timeout)
+            final_url, content_type, body = get(
+                candidate, timeout=min(timeout, budget.remaining()), budget=budget
+            )
+            budget.remaining()
             if source_base_domain(final_url) != route_domain or (
                 urlparse(final_url).path in {"", "/"}
                 and urlparse(ctx.route_url).path not in {"", "/"}
@@ -611,8 +648,18 @@ def discover_route(
             if kind == "primary":
                 primary_ok = True
         except Exception as exc:  # noqa: BLE001 - isolate route errors so batch finishes
-            if kind != "probe" or not primary_ok:
-                yield {"_error": str(exc), "_candidate": candidate}
+            elapsed = time.monotonic() - started
+            expired = isinstance(exc, RouteDeadlineExceeded) or elapsed >= route_timeout
+            if expired or kind != "probe" or not primary_ok:
+                yield {
+                    "_error": str(exc) or type(exc).__name__,
+                    "_candidate": candidate,
+                    "duration_seconds": round(elapsed, 3),
+                    "status": budget.status,
+                    "attempts": budget.attempts,
+                }
+            if expired:
+                break
         if not is_sitemap and max_urls_per_route and len(rows) >= max_urls_per_route:
             break
 
@@ -621,7 +668,8 @@ def discover_route(
         url = normalize_url(latest.get("url"), ctx.route_url)
         if not url or (not is_feed and source_base_domain(url) != route_domain):
             continue
-        if not looks_like_article(url, feed=is_feed):
+        title = clean_text(latest.get("title") or latest.get("anchor_text"))
+        if not looks_like_article(url, title, feed=is_feed):
             continue
         if (
             not is_sitemap
@@ -637,7 +685,7 @@ def discover_route(
         add(
             {
                 "url": url,
-                "title": clean_text(latest.get("title")),
+                "title": title,
                 "published_at": latest_pub,
                 "modified_at": latest_mod,
             },
@@ -671,6 +719,7 @@ def extract_routes(
     max_pages: int,
     max_sitemaps_per_route: int,
     max_urls_per_route: int,
+    route_timeout: int = 35,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     client = HttpClient(delay)
     routes = list(contexts)
@@ -685,6 +734,7 @@ def extract_routes(
                     routes[index],
                     timeout,
                     client=client,
+                    route_timeout=route_timeout,
                     max_pages=max_pages,
                     max_sitemaps_per_route=max_sitemaps_per_route,
                     max_urls_per_route=max_urls_per_route,
@@ -710,6 +760,9 @@ def extract_routes(
                         "error_type": "route_discovery_failed",
                         "message": item["_error"],
                         "candidate_url": item.get("_candidate"),
+                        "duration_seconds": item["duration_seconds"],
+                        "status": item["status"],
+                        "attempts": item["attempts"],
                         "retrieved_at": now_iso(),
                     }
                 )
@@ -761,6 +814,10 @@ def main() -> int:
     parser.add_argument("--output", default="extracting-urls/news_urls.json")
     parser.add_argument("--errors", default="extracting-urls/errors.json")
     parser.add_argument("--timeout", type=int, default=25)
+    parser.add_argument(
+        "--route-timeout", type=int, default=35,
+        help="Total seconds per Stage 2 route, including retries and pagination.",
+    )
     parser.add_argument("--delay", type=float, default=0.35)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--max-pages", type=int, default=5)
@@ -779,7 +836,9 @@ def main() -> int:
         help="Maximum number of unique article URLs to write for each source.",
     )
     args = parser.parse_args()
-    if min(args.workers, args.max_pages, args.max_sitemaps_per_route, args.timeout) < 1:
+    if min(
+        args.workers, args.max_pages, args.max_sitemaps_per_route, args.timeout, args.route_timeout
+    ) < 1:
         parser.error("workers, page/sitemap limits and timeout must be positive")
     if args.delay < 0 or args.max_urls_per_route < 0:
         parser.error("delay and URL limit must be non-negative")
@@ -793,6 +852,7 @@ def main() -> int:
         iter_route_contexts(data),
         workers=args.workers,
         timeout=args.timeout,
+        route_timeout=args.route_timeout,
         delay=args.delay,
         max_pages=args.max_pages,
         max_sitemaps_per_route=args.max_sitemaps_per_route,

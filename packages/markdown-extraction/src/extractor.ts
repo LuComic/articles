@@ -10,7 +10,7 @@ import type {
 import { cleanBody, parseDocument } from "./internal/dom.js";
 import { pageMetadata } from "./internal/metadata.js";
 import { feedExtract, isFeedBacked } from "./internal/feed.js";
-import { fetchUrl } from "./internal/fetch.js";
+import { fetchUrl, HttpStatusError } from "./internal/fetch.js";
 import {
   acceptRecord,
   articleRecord,
@@ -27,7 +27,12 @@ import {
   isArchiveOrTeaserPage,
   readabilityExtract,
 } from "./internal/site-extractors.js";
-import { errorMessage, errorType, validateHttpUrl } from "./internal/utils.js";
+import {
+  domainFromUrl,
+  errorMessage,
+  errorType,
+  validateHttpUrl,
+} from "./internal/utils.js";
 
 const COMBINED_METHOD = "typescript_url_to_markdown_fallback_extractor";
 
@@ -67,9 +72,11 @@ export async function extractArticle(
   if (result.record) {
     return result.record;
   }
-  const last = result.errors.at(-1);
+  const chain = result.errors
+    .map((attempt) => `${attempt.extraction_method}: ${attempt.message}`)
+    .join(" → ");
   throw new ArticleExtractionError(
-    last?.message || "No extractor returned a valid article",
+    chain || "No extractor returned a valid article",
     result.errors,
   );
 }
@@ -80,35 +87,35 @@ export async function tryExtractArticle(
 ): Promise<ArticleExtractionResult> {
   const row = normalizeInput(input);
   const attempts: ExtractionError[] = [];
-  let html = "";
-  let finalUrl = row.url;
-
-  try {
-    const fetched = await fetchUrl(row.url, options);
-    html = fetched.text;
-    finalUrl = fetched.finalUrl;
-  } catch (error) {
-    attempts.push(
-      errorRecord(
-        row,
-        errorType(error),
-        errorMessage(error),
-        "fetch_article_html",
-      ),
-    );
-  }
-
-  if (html) {
-    const extracted = await tryHtmlExtractors(
+  let httpStatus: number | undefined;
+  let url = row.url;
+  for (let depth = 0; depth <= 1; depth++) {
+    let fetched;
+    try {
+      fetched = await fetchUrl(url, options);
+    } catch (error) {
+      if (error instanceof HttpStatusError) httpStatus = error.status;
+      attempts.push(
+        errorRecord(
+          { ...row, url },
+          errorType(error),
+          errorMessage(error),
+          "fetch_article_html",
+        ),
+      );
+      break;
+    }
+    if (!fetched.text) break;
+    const result = await tryHtmlExtractors(
       row,
-      html,
-      finalUrl,
+      fetched.text,
+      fetched.finalUrl,
       options,
       attempts,
     );
-    if (extracted) {
-      return { record: extracted, errors: attempts };
-    }
+    if (result?.record) return { record: result.record, errors: attempts };
+    if (!result?.pointer) break;
+    url = result.pointer;
   }
 
   if (isFeedBacked(row)) {
@@ -118,7 +125,58 @@ export async function tryExtractArticle(
     }
   }
 
-  return { record: null, errors: attempts };
+  // At most two HTML passes and one feed attempt. Bound third-party messages too.
+  return {
+    record: null,
+    ...(httpStatus !== undefined && { httpStatus }),
+    errors: attempts.map((attempt) => ({
+      ...attempt,
+      message: attempt.message.replace(/\s+/g, " ").slice(0, 256),
+    })),
+  };
+}
+
+function valitsusPointer(document: Document, finalUrl: string): string | null {
+  const fields = document.querySelectorAll(
+    ".field--name-field-lead-text, .field--name-field-summary-news, .field--name-field-news-components, .field--name-body, .article-body, .entry-content",
+  );
+  const sections = fields.length
+    ? fields
+    : document.querySelectorAll("main article, body > article");
+  const currentPath = new URL(finalUrl).pathname;
+  const targets = new Set<string>();
+  let length = 0;
+  for (const section of sections) {
+    const text = section.textContent.replace(/\s+/g, " ").trim();
+    length += text.length;
+    if (length > 500) return null;
+    const links = Array.from(section.querySelectorAll("a[href]"), (a) =>
+      a.getAttribute("href")!,
+    );
+    // The Estonian lead sometimes contains a bare URL instead of an anchor.
+    links.push(
+      ...(text.match(/https?:\/\/[^\s<>"]+/gi) || []).map((url) =>
+        url.replace(/[.,;)]+$/, ""),
+      ),
+    );
+    for (const link of links) {
+      const target = URL.parse(link, finalUrl);
+      if (
+        !target ||
+        !/^https?:$/.test(target.protocol) ||
+        target.username ||
+        target.password ||
+        target.port ||
+        domainFromUrl(target.href) !== "valitsus.ee" ||
+        !/^\/(en\/news|uudised)\/[^/]+\/?$/.test(target.pathname) ||
+        target.pathname === currentPath
+      )
+        return null;
+      target.hash = "";
+      targets.add(target.href);
+    }
+  }
+  return targets.size === 1 ? [...targets][0] : null;
 }
 
 async function tryHtmlExtractors(
@@ -127,7 +185,7 @@ async function tryHtmlExtractors(
   finalUrl: string,
   options: ToMarkdownOptions,
   attempts: ExtractionError[],
-): Promise<ArticleRecord | null> {
+): Promise<{ record: ArticleRecord | null; pointer: string | null } | null> {
   let document: Document;
   let metadata;
   try {
@@ -207,7 +265,8 @@ async function tryHtmlExtractors(
       });
       const [ok, problem] = acceptRecord(record, options, linkDensity);
       if (ok) {
-        const score = Math.round(candidateScore(record, linkDensity) * 100) / 100;
+        const score =
+          Math.round(candidateScore(record, linkDensity) * 100) / 100;
         evaluations.push({
           method: candidate.extractionMethod,
           status: "valid",
@@ -277,7 +336,14 @@ async function tryHtmlExtractors(
     best.candidate_evaluations = evaluations;
     best.combined_extraction_method = COMBINED_METHOD;
   }
-  return best;
+  const pointer =
+    !best &&
+    domainFromUrl(row.url) === "valitsus.ee" &&
+    domainFromUrl(finalUrl) === "valitsus.ee" &&
+    evaluations.some((evaluation) => evaluation.error === "body_too_short")
+      ? valitsusPointer(document, finalUrl)
+      : null;
+  return { record: best, pointer };
 }
 
 async function tryFeedExtractor(

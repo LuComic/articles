@@ -640,17 +640,21 @@ class SourceDiscovery:
             score += 0.15
         return round(min(1.0, score), 2)
 
-    def homepage_candidates(self, source_base: str) -> List[Tuple[str, str, Set[str]]]:
-        response = self.http.get(source_base, timeout=min(8, self.cfg.timeout))
+    def homepage_candidates(
+        self, source_base: str, response: Optional[requests.Response] = None
+    ) -> List[Tuple[str, str, Set[str]]]:
+        if response is None:
+            response = self.http.get(source_base, timeout=min(8, self.cfg.timeout))
         if not response or response.status_code >= 400:
             return []
         try:
             parser = parse_page(response.text)
         except Exception:
             return []
+        page_url = response.url or source_base
         found: List[Tuple[str, str, Set[str]]] = []
         for feed_url in parser.feed_links:
-            normalized = normalize_url(feed_url, source_base)
+            normalized = normalize_url(feed_url, page_url)
             if normalized:
                 found.append((normalized, "feed declaration", {"homepage_feed"}))
         source_domain = domain(source_base)
@@ -658,7 +662,7 @@ class SourceDiscovery:
             combined = f"{href} {text}".lower()
             if not any(keyword in combined for keyword in KEYWORDS):
                 continue
-            normalized = normalize_url(href, source_base)
+            normalized = normalize_url(href, page_url)
             if normalized and domain(normalized) == source_domain:
                 found.append((normalized, text, {"homepage_link"}))
         return found
@@ -751,10 +755,12 @@ class SourceDiscovery:
             for path in KNOWN_PATHS + CMS_PATHS
         ]
 
-    def candidate_routes(self, source_base: str) -> List[Tuple[str, str, Set[str]]]:
+    def candidate_routes(
+        self, source_base: str, homepage: Optional[requests.Response] = None
+    ) -> List[Tuple[str, str, Set[str]]]:
         candidates = [
             *self.sitemap_candidates(source_base),
-            *self.homepage_candidates(source_base),
+            *self.homepage_candidates(source_base, homepage),
             *self.fixed_path_candidates(source_base),
         ]
         unique = {}
@@ -820,7 +826,7 @@ class SourceDiscovery:
             ),
             verified_by=set(org.discovered_from),
         )
-        candidates = self.candidate_routes(source_base)
+        candidates = self.candidate_routes(source_base, health)
         self.progress(
             f"  Checking {len(candidates)} route candidates for {source_domain}..."
         )

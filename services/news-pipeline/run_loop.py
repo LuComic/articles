@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SOURCES_FILE = ROOT / "finding-sources/public_sector_sources.json"
 URLS_FILE = ROOT / "extracting-urls/news_urls.json"
+ERRORS_FILE = ROOT / "extracting-urls/errors.json"
 SHARED_DIR = Path(os.environ.get("PIPELINE_SHARED_DIR", "/data/pipeline"))
 
 URLS_INTERVAL_SEC = int(os.environ.get("PIPELINE_URLS_INTERVAL_SEC", "900"))
@@ -29,10 +30,9 @@ def _handle_signal(signum: int, _frame: object) -> None:
 
 def _export_outputs() -> None:
     SHARED_DIR.mkdir(parents=True, exist_ok=True)
-    if SOURCES_FILE.exists():
-        shutil.copy2(SOURCES_FILE, SHARED_DIR / "public_sector_sources.json")
-    if URLS_FILE.exists():
-        shutil.copy2(URLS_FILE, SHARED_DIR / "news_urls.json")
+    for output in (SOURCES_FILE, URLS_FILE, ERRORS_FILE):
+        if output.exists():
+            shutil.copy2(output, SHARED_DIR / output.name)
 
 
 def _run_cmd(args: list[str]) -> bool:

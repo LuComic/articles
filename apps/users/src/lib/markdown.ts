@@ -8,7 +8,7 @@ export function renderArticleMarkdown(
 	articleTitle?: string | null,
 	articleLead?: string | null
 ): string {
-	const normalized = markdown.replace(/\r\n?/g, '\n').trim();
+	const normalized = collapseMultilineLinks(markdown.replace(/\r\n?/g, '\n').trim());
 	if (!normalized) return '';
 
 	const lines = normalized.split('\n');
@@ -140,11 +140,13 @@ export function renderArticleMarkdown(
 		}
 
 		// Standalone image line
-		const imageLine = trimmed.match(/^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)$/);
+		const imageLine = parseStandaloneImage(trimmed);
 		if (imageLine) {
-			const alt = escapeHtml(imageLine[1]);
-			const src = sanitizeUrl(imageLine[2]);
-			const caption = imageLine[3] ? `<figcaption>${escapeHtml(imageLine[3])}</figcaption>` : '';
+			const alt = escapeHtml(imageLine.alt);
+			const src = sanitizeUrl(imageLine.url);
+			const caption = imageLine.title
+				? `<figcaption>${escapeHtml(imageLine.title)}</figcaption>`
+				: '';
 			if (src) {
 				blocks.push(`<figure><img src="${src}" alt="${alt}" loading="lazy" />${caption}</figure>`);
 			}
@@ -160,7 +162,7 @@ export function renderArticleMarkdown(
 			if (
 				paragraphLines.length > 0 &&
 				(/^(#{1,6}\s+|```|>|[-*+]\s+|\d+[.)]\s+|(-{3,}|\*{3,}|_{3,})$)/.test(current) ||
-					/^!\[[^\]]*\]\([^)]+\)$/.test(current))
+					parseStandaloneImage(current) !== null)
 			) {
 				break;
 			}
@@ -178,10 +180,167 @@ export function renderArticleMarkdown(
 			skippedLeadingLead = true;
 			continue;
 		}
-		blocks.push(`<p>${renderInline(paragraphText)}</p>`);
+		const renderedParagraph = renderInline(paragraphText).trim();
+		if (renderedParagraph) {
+			blocks.push(`<p>${renderedParagraph}</p>`);
+		}
 	}
 
 	return blocks.join('\n');
+}
+
+interface ParsedDestination {
+	url: string;
+	title?: string;
+	endIndex: number;
+}
+
+function parseDestination(input: string, openParenIndex: number): ParsedDestination | null {
+	if (input[openParenIndex] !== '(') return null;
+	let i = openParenIndex + 1;
+	while (i < input.length && /\s/.test(input[i])) i += 1;
+	if (i >= input.length) return null;
+
+	let url = '';
+	if (input[i] === '<') {
+		i += 1;
+		const start = i;
+		while (i < input.length && input[i] !== '>' && input[i] !== '\n') i += 1;
+		if (i >= input.length || input[i] !== '>') return null;
+		url = input.slice(start, i).trim();
+		i += 1;
+	} else {
+		const start = i;
+		let parenDepth = 0;
+		while (i < input.length) {
+			const ch = input[i];
+			if (ch === '\\' && i + 1 < input.length) {
+				i += 2;
+				continue;
+			}
+			if (/\s/.test(ch)) break;
+			if (ch === '(') {
+				parenDepth += 1;
+			} else if (ch === ')') {
+				if (parenDepth === 0) break;
+				parenDepth -= 1;
+			}
+			i += 1;
+		}
+		url = input.slice(start, i);
+	}
+
+	if (!url) return null;
+
+	while (i < input.length && /\s/.test(input[i])) i += 1;
+
+	let title: string | undefined;
+	if (i < input.length && (input[i] === '"' || input[i] === "'")) {
+		const quote = input[i];
+		i += 1;
+		let buf = '';
+		while (i < input.length && input[i] !== quote) {
+			if (input[i] === '\\' && i + 1 < input.length) {
+				buf += input[i + 1];
+				i += 2;
+				continue;
+			}
+			buf += input[i];
+			i += 1;
+		}
+		if (i >= input.length || input[i] !== quote) return null;
+		title = buf;
+		i += 1;
+		while (i < input.length && /\s/.test(input[i])) i += 1;
+	}
+
+	if (i >= input.length || input[i] !== ')') return null;
+	return { url, title, endIndex: i + 1 };
+}
+
+function findMatchingBracket(input: string, openBracketIndex: number): number {
+	let depth = 0;
+	for (let i = openBracketIndex; i < input.length; i += 1) {
+		const ch = input[i];
+		if (ch === '\\' && i + 1 < input.length) {
+			i += 1;
+			continue;
+		}
+		if (ch === '[') depth += 1;
+		else if (ch === ']') {
+			depth -= 1;
+			if (depth === 0) return i;
+		}
+	}
+	return -1;
+}
+
+function parseStandaloneImage(
+	line: string
+): { alt: string; url: string; title?: string } | null {
+	if (!line.startsWith('![')) return null;
+	const closeBracket = findMatchingBracket(line, 1);
+	if (closeBracket < 0 || line[closeBracket + 1] !== '(') return null;
+	const dest = parseDestination(line, closeBracket + 1);
+	if (!dest || dest.endIndex !== line.length) return null;
+	return { alt: line.slice(2, closeBracket), url: dest.url, title: dest.title };
+}
+
+function replaceMarkdownLinksAndImages(
+	input: string,
+	stash: (html: string) => string
+): string {
+	let out = '';
+	let i = 0;
+
+	while (i < input.length) {
+		const isImage = input[i] === '!' && input[i + 1] === '[';
+		const isLink = input[i] === '[';
+
+		if (isImage || isLink) {
+			const openBracket = isImage ? i + 1 : i;
+			const closeBracket = findMatchingBracket(input, openBracket);
+			if (closeBracket >= 0 && input[closeBracket + 1] === '(') {
+				const dest = parseDestination(input, closeBracket + 1);
+				if (dest) {
+					const innerRaw = input.slice(openBracket + 1, closeBracket);
+					const safeUrl = sanitizeUrl(dest.url);
+
+					if (isImage) {
+						if (safeUrl) {
+							const alt = escapeHtml(innerRaw);
+							const titleAttr = dest.title ? ` title="${escapeHtml(dest.title)}"` : '';
+							out += stash(`<img src="${safeUrl}" alt="${alt}"${titleAttr} loading="lazy" />`);
+						}
+						i = dest.endIndex;
+						continue;
+					}
+
+					// Link (may wrap an image like [![alt](img "title")](href) or be empty [](url))
+					const renderedLabel = renderInline(innerRaw).trim();
+					if (!renderedLabel) {
+						i = dest.endIndex;
+						continue;
+					}
+					if (!safeUrl) {
+						out += stash(renderedLabel);
+					} else {
+						const titleAttr = dest.title ? ` title="${escapeHtml(dest.title)}"` : '';
+						out += stash(
+							`<a href="${safeUrl}"${titleAttr} target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`
+						);
+					}
+					i = dest.endIndex;
+					continue;
+				}
+			}
+		}
+
+		out += input[i];
+		i += 1;
+	}
+
+	return out;
 }
 
 function renderInline(text: string): string {
@@ -192,24 +351,16 @@ function renderInline(text: string): string {
 		return `@@MDTOKEN_${id}@@`;
 	};
 
-	let result = escapeHtml(text);
-
 	// Inline code first so formatting inside backticks is untouched
-	result = result.replace(/`([^`]+)`/g, (_, code: string) => stash(`<code>${code}</code>`));
+	let result = text.replace(/`([^`]+)`/g, (_, code: string) =>
+		stash(`<code>${escapeHtml(code)}</code>`)
+	);
 
-	// Inline images
-	result = result.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt: string, rawUrl: string) => {
-		const safe = sanitizeUrl(unescapeHtml(rawUrl));
-		if (!safe) return '';
-		return stash(`<img src="${safe}" alt="${alt}" loading="lazy" />`);
-	});
+	// Images and links (including nested linked images, titles with parens, and empty links)
+	result = replaceMarkdownLinksAndImages(result, stash);
 
-	// Links
-	result = result.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label: string, rawUrl: string) => {
-		const safe = sanitizeUrl(unescapeHtml(rawUrl));
-		if (!safe) return label;
-		return stash(`<a href="${safe}" target="_blank" rel="noopener noreferrer">${label}</a>`);
-	});
+	// Escape remaining raw text after stashing validated HTML tokens
+	result = escapeHtml(result);
 
 	// Bold + italic
 	result = result.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
@@ -261,6 +412,33 @@ function sanitizeUrl(value: string): string | null {
 	}
 }
 
+function collapseMultilineLinks(input: string): string {
+	let out = '';
+	let i = 0;
+
+	while (i < input.length) {
+		if (input[i] === '[' && (i === 0 || input[i - 1] !== '!')) {
+			const closeBracket = findMatchingBracket(input, i);
+			if (closeBracket >= 0 && input[closeBracket + 1] === '(') {
+				const dest = parseDestination(input, closeBracket + 1);
+				if (dest) {
+					const rawLabel = input.slice(i + 1, closeBracket);
+					if (rawLabel.includes('\n')) {
+						const collapsed = rawLabel.replace(/\s*\n+\s*/g, ' ').trim();
+						out += `[${collapsed}]${input.slice(closeBracket + 1, dest.endIndex)}`;
+						i = dest.endIndex;
+						continue;
+					}
+				}
+			}
+		}
+		out += input[i];
+		i += 1;
+	}
+
+	return out;
+}
+
 function escapeHtml(value: string): string {
 	return value
 		.replace(/&/g, '&amp;')
@@ -268,13 +446,4 @@ function escapeHtml(value: string): string {
 		.replace(/>/g, '&gt;')
 		.replace(/"/g, '&quot;')
 		.replace(/'/g, '&#39;');
-}
-
-function unescapeHtml(value: string): string {
-	return value
-		.replace(/&amp;/g, '&')
-		.replace(/&lt;/g, '<')
-		.replace(/&gt;/g, '>')
-		.replace(/&quot;/g, '"')
-		.replace(/&#39;/g, "'");
 }

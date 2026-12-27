@@ -1,7 +1,7 @@
 import { extractFromHtml } from "@extractus/article-extractor";
 import { Readability } from "@mozilla/readability";
 import type { UrlRow } from "../types.js";
-import { cleanBody, parseDocument, textOf } from "./dom.js";
+import { cleanBody, parseDocument, RELATED_CONTENT, textOf } from "./dom.js";
 import type { Candidate, HtmlExtractor } from "./types.js";
 import { cleanText, domainFromUrl } from "./utils.js";
 
@@ -21,27 +21,31 @@ export const readabilityExtract: HtmlExtractor = Object.assign(
 );
 
 export function isArchiveOrTeaserPage(document: Document): boolean {
+  const inMainContent = (node: Element) => !node.closest(RELATED_CONTENT);
   const nonTeaserNews = Array.from(
     document.querySelectorAll(
       "article.node--type-news:not(.node--view-mode-teaser)",
     ),
-  ).filter((node) => !node.closest(".node--view-mode-teaser, article.teaser"));
+  ).filter((node) => inMainContent(node) && !isInTeaser(node));
   if (nonTeaserNews.length === 1) {
     return false;
   }
-  const teasers = document.querySelectorAll(
-    ".node--view-mode-teaser, article.teaser",
-  );
+  const teasers = Array.from(
+    document.querySelectorAll(".node--view-mode-teaser, article.teaser"),
+  ).filter(inMainContent);
   if (teasers.length >= 2) {
     return true;
   }
   const main = document.querySelector("main") || document.body || document;
-  const articles = Array.from(main.querySelectorAll("article"));
+  const articles = Array.from(main.querySelectorAll("article")).filter(
+    inMainContent,
+  );
   if (articles.length >= 2) {
     const linkedCards = articles.filter(
       (art) =>
-        Boolean(art.querySelector("h2 a[href], h3 a[href], a.read-more[href]")) &&
-        !art.querySelector("h1"),
+        Boolean(
+          art.querySelector("h2 a[href], h3 a[href], a.read-more[href]"),
+        ) && !art.querySelector("h1"),
     );
     if (
       linkedCards.length >= 2 &&
@@ -99,10 +103,31 @@ function deterministicSelectorExtractImpl(
   const domain = (cleanText(row.source_domain) || domainFromUrl(finalUrl) || "")
     .toLowerCase()
     .replace(/^www\./, "");
+  if (domain === "cooppank.ee" || domain === "kaupmeesteliit.ee") {
+    const coop = domain === "cooppank.ee";
+    const article = document.querySelector(
+      coop ? "main .content-block__content:has(> h1)" : "noscript > article",
+    );
+    // The noscript article stores the category before the date and intro after it.
+    const parts = article?.querySelectorAll<HTMLElement>(
+      coop ? ":scope > .text, :scope > .jsx-parser" : ":scope > time ~ *",
+    );
+    const body = parts && combineElements(document, Array.from(parts));
+    if (article && body) {
+      return {
+        title: textOf(article.querySelector("h1")),
+        body: cleanBody(body, finalUrl),
+        extractionMethod: deterministicSelectorExtract.methodName,
+        extractionConfidence: "high",
+      };
+    }
+  }
   const leadSelector =
     ".field--name-field-lead-text, .field--name-field-summary-news";
   const allComponents = Array.from(
-    document.querySelectorAll<HTMLElement>(".field--name-field-news-components"),
+    document.querySelectorAll<HTMLElement>(
+      ".field--name-field-news-components",
+    ),
   ).filter((node) => !isInTeaser(node));
   const pageLead =
     Array.from(document.querySelectorAll<HTMLElement>(leadSelector)).find(

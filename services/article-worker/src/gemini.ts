@@ -8,6 +8,8 @@ export interface GeminiConfig {
 	timeoutMs?: number;
 	maxRetries?: number;
 	fetchImpl?: typeof fetch;
+	signal?: AbortSignal;
+	beforeRequest?: (signal?: AbortSignal) => Promise<void>;
 }
 
 export interface GeminiEnrichmentResult {
@@ -30,15 +32,71 @@ export function isGeminiConfigured(): boolean {
 	return getGeminiApiKey() !== null;
 }
 
-function retryDelay(header: string | null, attempt: number): number {
-	let delay = 1000 * 2 ** attempt;
-	if (header?.trim()) {
-		const ms = Number.isFinite(Number(header))
-			? Number(header) * 1000
-			: Date.parse(header) - Date.now();
-		if (Number.isFinite(ms)) delay = Math.max(0, ms);
+export class GeminiApiError extends Error {
+	readonly authError: boolean;
+	constructor(
+		message: string,
+		readonly retryable: boolean,
+		readonly status?: number,
+		readonly code?: string
+	) {
+		super(message);
+		this.name = 'GeminiApiError';
+		this.authError = status === 401 || status === 403;
 	}
-	return Math.min(delay, 30_000);
+}
+
+const safeCodes = new Set([
+	'UNAUTHENTICATED',
+	'PERMISSION_DENIED',
+	'API_KEY_INVALID',
+	'API_KEY_EXPIRED',
+	'API_KEY_SERVICE_BLOCKED',
+	'API_KEY_HTTP_REFERRER_BLOCKED',
+	'API_KEY_IP_ADDRESS_BLOCKED',
+	'API_KEY_ANDROID_APP_BLOCKED',
+	'API_KEY_IOS_APP_BLOCKED',
+	'SERVICE_DISABLED',
+	'BILLING_DISABLED',
+	'CONSUMER_INVALID',
+	'ACCESS_TOKEN_SCOPE_INSUFFICIENT',
+	'IAM_PERMISSION_DENIED',
+	'CREDENTIALS_MISSING',
+	'RESOURCE_EXHAUSTED',
+	'UNAVAILABLE',
+	'INVALID_ARGUMENT',
+	'NOT_FOUND',
+	'DEADLINE_EXCEEDED',
+	'INTERNAL'
+]);
+
+async function httpError(response: Response, method: string) {
+	const { status } = response;
+	const retryable = status === 408 || status === 429 || status >= 500;
+	const body = (await response.json().catch(() => null)) as {
+		error?: { status?: string; details?: { reason?: string }[] };
+	} | null;
+	const error = body?.error;
+	const details = Array.isArray(error?.details) ? error.details : [];
+	const reason = details.find((detail) => safeCodes.has(detail?.reason ?? ''))?.reason;
+	const code = safeCodes.has(error?.status ?? '') ? error?.status : undefined;
+	const diagnostic = [...new Set([code, reason].filter(Boolean))].join('/');
+	return new GeminiApiError(
+		`Gemini ${method} failed (HTTP ${status})` + (diagnostic ? `: ${diagnostic}` : ''),
+		retryable,
+		status,
+		reason ?? code
+	);
+}
+
+function retryDelay(header: string | null, attempt: number): number {
+	const backoff = Math.min(25_000, 500 * 2 ** attempt) * (1 + Math.random() * 0.2);
+	const ms = header?.trim()
+		? Number.isFinite(Number(header))
+			? Number(header) * 1000
+			: Date.parse(header) - Date.now()
+		: NaN;
+	return Math.min(30_000, Number.isFinite(ms) ? Math.max(0, ms) : backoff);
 }
 
 async function post<T>(
@@ -58,34 +116,37 @@ async function post<T>(
 	const request = config.fetchImpl ?? fetch;
 
 	for (let attempt = 0; ; attempt++) {
-		const signal = AbortSignal.timeout(config.timeoutMs ?? 30_000);
-		let response: Response;
+		config.signal?.throwIfAborted();
+		await config.beforeRequest?.(config.signal);
+		config.signal?.throwIfAborted();
+		const timeout = AbortSignal.timeout(config.timeoutMs ?? 30_000);
+		const signal = config.signal ? AbortSignal.any([timeout, config.signal]) : timeout;
+		let retryAfter: string | null = null;
 		try {
-			response = await request(url, {
+			const response = await request(url, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
 				body,
 				signal
 			});
-		} catch {
-			throw new Error(signal.aborted ? 'Gemini request timed out' : 'Gemini request failed');
-		}
-		if (response.ok) {
-			try {
-				return (await response.json()) as T;
-			} catch {
-				throw new Error(
-					signal.aborted ? 'Gemini request timed out' : 'Invalid Gemini JSON response'
-				);
+			if (!response.ok) {
+				retryAfter = response.headers.get('Retry-After');
+				throw await httpError(response, method);
 			}
+			return (await response.json()) as T;
+		} catch (cause) {
+			config.signal?.throwIfAborted();
+			const error =
+				cause instanceof GeminiApiError
+					? cause
+					: timeout.aborted
+						? new GeminiApiError('Gemini request timed out', true)
+						: cause instanceof SyntaxError
+							? new GeminiApiError('Invalid Gemini JSON response', false)
+							: new GeminiApiError('Gemini request failed', true);
+			if (!error.retryable || attempt >= (config.maxRetries ?? 3)) throw error;
+			await sleep(retryDelay(retryAfter, attempt), undefined, { signal: config.signal });
 		}
-
-		await response.body?.cancel().catch(() => {});
-		const retryable = response.status === 429 || response.status >= 500;
-		if (!retryable || attempt >= (config.maxRetries ?? 3)) {
-			throw new Error(`Gemini ${method} failed (HTTP ${response.status})`);
-		}
-		await sleep(retryDelay(response.headers.get('Retry-After'), attempt));
 	}
 }
 

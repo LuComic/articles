@@ -139,7 +139,7 @@ test('rejects blank credentials before sending a request and masks transport err
 		'Missing Gemini API key'
 	);
 	expect(calls).toHaveLength(0);
-	await expect(enrichArticleWithGemini(article, config)).rejects.toThrow(
+	await expect(enrichArticleWithGemini(article, { ...config, maxRetries: 0 })).rejects.toThrow(
 		new Error('Gemini request failed')
 	);
 });
@@ -181,4 +181,67 @@ test('embedding input prefers the AI summary and falls back to the original summ
 	);
 	expect(buildEmbeddingInput({ ...input, aiSummary: ' ' })).toBe('Title\nLead\nnews\nSource');
 	expect(buildEmbeddingInput({ title: 'Title' })).toBe('Title');
+});
+
+for (const status of [401, 403]) {
+	test(`HTTP ${status} only exposes known diagnostics and never retries`, async () => {
+		const { config, calls } = mockConfig(() =>
+			Response.json(
+				{
+					error: {
+						status: 'PERMISSION_DENIED',
+						message: 'secret-key',
+						details: [{ reason: 'ARTICLE_CONTENT' }, { reason: 'API_KEY_SERVICE_BLOCKED' }]
+					}
+				},
+				{ status }
+			)
+		);
+		await expect(embedTextWithGemini('text', config)).rejects.toMatchObject({
+			message: `Gemini embedContent failed (HTTP ${status}): PERMISSION_DENIED/API_KEY_SERVICE_BLOCKED`,
+			status,
+			retryable: false,
+			authError: true,
+			code: 'API_KEY_SERVICE_BLOCKED'
+		});
+		expect(calls).toHaveLength(1);
+	});
+}
+
+test('retries network failures and HTTP 408 with HTTP date', async () => {
+	let attempt = 0;
+	const { config, calls } = mockConfig(() => {
+		if (++attempt === 1) throw new TypeError('secret');
+		if (attempt === 2)
+			return new Response(null, {
+				status: 408,
+				headers: { 'Retry-After': new Date(0).toUTCString() }
+			});
+		return Response.json({ embedding: { values: [1] } });
+	});
+	expect(await embedTextWithGemini('text', { ...config, embeddingDimensions: 1 })).toEqual([1]);
+	expect(calls).toHaveLength(3);
+});
+
+test('retries timeouts but stops immediately on external cancellation', async () => {
+	const controller = new AbortController();
+	let calls = 0;
+	const fetchImpl = (async (_, init) => {
+		calls++;
+		if (calls === 2) controller.abort();
+		const signal = init!.signal!;
+		signal.throwIfAborted();
+		return new Promise<Response>((_, reject) =>
+			signal.addEventListener('abort', () => reject(signal.reason))
+		);
+	}) as typeof fetch;
+	await expect(
+		embedTextWithGemini('text', {
+			apiKey: 'key',
+			timeoutMs: 10,
+			signal: controller.signal,
+			fetchImpl
+		})
+	).rejects.toMatchObject({ name: 'AbortError' });
+	expect(calls).toBe(2);
 });

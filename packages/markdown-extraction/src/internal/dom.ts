@@ -1,6 +1,6 @@
 /// <reference path="../vendor.d.ts" />
 
-import { JSDOM } from "jsdom";
+import { JSDOM, VirtualConsole } from "jsdom";
 import TurndownService from "turndown";
 import * as turndownPluginGfm from "turndown-plugin-gfm";
 import {
@@ -14,15 +14,37 @@ import {
 } from "./utils.js";
 
 export function parseDocument(html: string, url: string): Document {
-  return new JSDOM(html, { url }).window.document;
+  const virtualConsole = new VirtualConsole().forwardTo(console, {
+    jsdomErrors: "none",
+  });
+  virtualConsole.on("jsdomError", (error) => {
+    const type = "type" in error ? error.type : undefined;
+    if (type === "css-parsing" || error.message === "Could not parse CSS stylesheet") return;
+    console.error(
+      type === "unhandled-exception" && error.cause instanceof Error
+        ? error.cause.stack
+        : error.message,
+    );
+  });
+  return new JSDOM(html, { url, virtualConsole }).window.document;
 }
+
+export const RELATED_CONTENT = [
+  "aside",
+  ".related-content",
+  ".related",
+  ".related-articles",
+  ".related-news",
+  ".related-posts",
+  ".field--name-field-related-news",
+  ".field--name-field-related-articles",
+].join(",");
 
 const NON_CONTENT = [
   "script",
   "style",
   "noscript",
   "nav",
-  "aside",
   "form",
   "iframe[src*='share']",
   "[role=navigation]",
@@ -44,12 +66,7 @@ const NON_CONTENT = [
   ".print-link",
   ".print-controls",
   ".btn-print",
-  ".related",
-  ".related-articles",
-  ".related-news",
-  ".related-posts",
-  ".field--name-field-related-news",
-  ".field--name-field-related-articles",
+  RELATED_CONTENT,
   ".entry-footer",
   ".post-navigation",
   ".comments",

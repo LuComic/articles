@@ -55,6 +55,10 @@ def parse_args() -> argparse.Namespace:
         help="Read existing JSON outputs and print counts without writing.",
     )
     parser.add_argument("--timeout", type=int, default=25)
+    parser.add_argument(
+        "--route-timeout", type=int, default=35,
+        help="Total seconds per Stage 2 route, including retries and pagination.",
+    )
     parser.add_argument("--delay", type=float, default=0.35)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument(
@@ -173,6 +177,8 @@ def main() -> int:
         "extracting-urls/errors.json",
         "--timeout",
         str(args.timeout),
+        "--route-timeout",
+        str(args.route_timeout),
         "--delay",
         str(args.delay),
         "--workers",

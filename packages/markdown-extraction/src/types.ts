@@ -91,6 +91,7 @@ export interface ExtractionError {
 }
 
 export interface ArticleExtractionResult {
+  httpStatus?: number;
   record: ArticleRecord | null;
   errors: ExtractionError[];
 }

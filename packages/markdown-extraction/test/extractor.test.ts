@@ -6,6 +6,7 @@ import {
   toMarkdown,
   tryExtractArticle,
 } from "../src/index.js";
+import { parseDocument } from "../src/internal/dom.js";
 import { fetchUrl } from "../src/internal/fetch.js";
 import type { ToMarkdownOptions, UrlRow } from "../src/index.js";
 
@@ -382,6 +383,7 @@ describe("HTTP handling", () => {
         retryDelayMs: 0,
       });
       expect(result.record).toBeNull();
+      expect(result.httpStatus).toBe(status);
       expect(result.errors[0].message).toContain(`HTTP ${status}`);
       expect(fetch).toHaveBeenCalledTimes(1);
     },
@@ -768,5 +770,143 @@ describe("batch extraction", () => {
       testOptions(visibleHtml, "https://example.org/news/release"),
     );
     expect(visibleResult.record?.published_at).toBe("2026-11-30");
+  });
+});
+
+describe("site-specific article layouts", () => {
+  it("combines only direct Coop Pank text and JSX blocks", async () => {
+    const url = "https://www.cooppank.ee/uudised/update";
+    const html = `<main><div class="content-block__content">
+      <h1>Bank update</h1><p class="text--size-small">16.12.2026</p>
+      <div class="text">Opening paragraph</div>
+      <div class="jsx-parser"><div class="text">${longParagraph}</div></div>
+      <div class="social"><div class="text">Share this</div></div>
+    </div></main>`;
+    const { record } = await tryExtractArticle(url, testOptions(html, url));
+    expect(record?.extraction_confidence).toBe("high");
+    expect(record?.body_text.replace(/\s+/g, " ")).toBe(
+      `Opening paragraph ${longParagraph}`,
+    );
+  });
+
+  it("keeps the Kaupmeeste Liit intro and blocks after the date", async () => {
+    const url = "https://kaupmeesteliit.ee/uudised/update";
+    const html = `<body><noscript><article>
+      <h1>Retail update</h1><p>UUDISED</p><time>2026-11-09</time>
+      <p>Opening paragraph</p><div data-block-type="paragraph">${longParagraph}</div>
+    </article></noscript></body>`;
+    const { record } = await tryExtractArticle(url, testOptions(html, url));
+    expect(record?.title).toBe("Retail update");
+    expect(record?.body_text.replace(/\s+/g, " ")).toBe(
+      `Opening paragraph ${longParagraph}`,
+    );
+  });
+
+  const cards = `<article class="teaser"><h2><a href="/one">One</a></h2></article>
+    <article class="teaser"><h2><a href="/two">Two</a></h2></article>`;
+  it.each(["aside", 'section class="related-posts"'])(
+    "ignores Employers cards in %s",
+    async (container) => {
+      const url = "https://employers.ee/story";
+      const html = `<main><article><h1>Employers update</h1>
+        <div class="entry-content"><p>${longParagraph}</p></div></article>
+        <${container}>${cards}</${container.split(" ")[0]}></main>`;
+      const { record } = await tryExtractArticle(url, testOptions(html, url));
+      expect(record?.body_text).toContain(longParagraph);
+      expect(record?.body_text).not.toContain("One");
+    },
+  );
+
+  it("rejects the same cards in an Employers listing", async () => {
+    const url = "https://employers.ee/news";
+    const result = await tryExtractArticle(
+      url,
+      testOptions(`<main>${cards}</main>`, url),
+    );
+    expect(result.record).toBeNull();
+    expect(result.errors[0].error_type).toBe("archive_or_teaser_page");
+  });
+
+  it("silences malformed CSS while forwarding other jsdom errors", () => {
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const doc = parseDocument("<style>}</style><p>Kept</p>", ministry);
+      expect(doc.body.textContent).toBe("Kept");
+      expect(stderr).not.toHaveBeenCalled();
+      doc.defaultView!.alert("unsupported");
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining("alert"));
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+});
+
+describe("Valitsus pointer articles", () => {
+  const url = "https://www.valitsus.ee/uudised/statement";
+  const target = "https://www.valitsus.ee/en/news/statement";
+  const pointer = (lead: string) =>
+    htmlResponse(`
+    <div class="field--name-field-lead-text">${lead}</div>
+    ${notice("<p>Full statement available in English.</p>")}`);
+
+  it("follows a plain URL and uses the destination metadata", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(pointer(target))
+      .mockResolvedValueOnce(
+        htmlResponse(`<html lang="en"><article class="node--type-news">
+        <h1>Full statement</h1><p>${longParagraph}</p></article></html>`),
+      );
+    const { record } = await tryExtractArticle(url, { fetch });
+    expect(fetch).toHaveBeenNthCalledWith(2, target, expect.anything());
+    expect(record).toMatchObject({
+      url,
+      final_url: target,
+      language: "en",
+      title: "Full statement",
+    });
+  });
+
+  it("preserves HTTP status and bounded attempts on a failed follow-up", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(pointer(target))
+      .mockResolvedValueOnce(
+        new Response("", { status: 503, statusText: "x".repeat(600) }),
+      );
+    const result = await tryExtractArticle(url, { fetch, retries: 0 });
+    expect(result.httpStatus).toBe(503);
+    expect(result.errors[0].error_type).toBe("body_too_short");
+    expect(result.errors.at(-1)?.url).toBe(target);
+    expect(result.errors.at(-1)?.message.length).toBeLessThanOrEqual(256);
+  });
+
+  it("stops after one linked article and retains both sets of errors", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        pointer('<a href="/en/news/statement">English</a>'),
+      )
+      .mockResolvedValueOnce(pointer('<a href="/uudised/another">More</a>'));
+    const result = await tryExtractArticle(url, { fetch });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(result.record).toBeNull();
+    expect(
+      result.errors.filter(
+        (error) =>
+          error.extraction_method === "deterministic_site_family_selectors" &&
+          error.error_type === "body_too_short",
+      ),
+    ).toHaveLength(2);
+  });
+
+  it.each([
+    "https://other.example/en/news/story",
+    target + " https://valitsus.ee/uudised/other",
+  ])("does not follow unsafe or ambiguous targets %s", async (lead) => {
+    const fetch = vi.fn().mockResolvedValueOnce(pointer(lead));
+    const result = await tryExtractArticle(url, { fetch });
+    expect(result.record).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });

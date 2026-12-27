@@ -8,6 +8,7 @@ language hints, and canonical deduplication keys.
 from __future__ import annotations
 
 import re
+from html import unescape
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
 ARTICLE_SECTIONS = (
@@ -55,6 +56,7 @@ CATEGORY_SLUGS = frozenset(
 
 NON_ARTICLE_SLUGS = frozenset(
     {
+        "liitu-uudiskirjaga",
         "kontakt",
         "kontaktid",
         "contact",
@@ -193,6 +195,36 @@ def is_homepage_path(url: str) -> bool:
     return not path or path in LANGUAGES
 
 
+def _domain_excludes_article(host: str, path: str, text: str) -> bool:
+    path = re.sub(r"^/(?:et|en|ru|uk)(?=/)", "", path)
+    if host == "eestipank.ee":
+        return path.startswith(("/kalender/", "/publikatsioonid/"))
+    if host == "tkmgrupp.ee":
+        return path.startswith(("/investorile/uldkoosolek-", "/investorile/üldkoosolek-"))
+    if host == "eis.ee":
+        return path.startswith("/eis-strateegia-")
+    if host == "pangaliit.ee":
+        return path.startswith("/finantskirjaoskus/")
+    if host not in {"koda.ee", "stat.ee"}:
+        return False
+
+    title = " ".join(unescape(text or "").replace("\xad", "").casefold().split())
+    if host == "koda.ee":
+        return path in {"/uudised/podcast", "/node/3561"} or title == "otsing liikmeskonnast"
+    if not path.startswith("/uudised/"):
+        return False
+    role = r"(?:andmeanal(?:uu|üü)tik|teenusejuht)"
+    return bool(
+        re.search(rf"(?:^|[-/]){role}(?:-\d+)?$", path)
+        or re.fullmatch(rf"(?:\w+ )*{role}[!.]?", title)
+        or re.search(
+            r"\b(?:tule statistikaametisse|ootab liituma|ootame (?:sind )?liituma|"
+            r"otsime (?:oma )?(?:meeskonda|tiimi)|tule (?:meile )?tööle|tööpakkumine)\b",
+            title,
+        )
+    )
+
+
 def looks_like_article_url(url: str, text: str = "", *, feed: bool = False) -> bool:
     parsed = urlparse(url)
     path = unquote(parsed.path).lower().rstrip("/")
@@ -200,6 +232,11 @@ def looks_like_article_url(url: str, text: str = "", *, feed: bool = False) -> b
         return False
     parts = [part for part in path.split("/") if part]
     slug = parts[-1] if parts else ""
+    if re.search(r"/taxonomy/term/\d+$|/support/categor(?:y|ies)(?:/|$)", path):
+        return False
+    host = (parsed.hostname or "").rstrip(".").removeprefix("www.")
+    if _domain_excludes_article(host, path, text):
+        return False
     if not slug:
         if feed and parsed.query:
             params = {

@@ -386,6 +386,36 @@ export async function markUrlDone(urlId: number, canonicalUrl?: string | null): 
 	`;
 }
 
+// Fallback for failed writes, including errors caused by unpersistable error text.
+// Match only the original claim in case a write committed before the connection dropped.
+export async function releaseFailedClaim(
+	urlId: number,
+	attempts: number,
+	permanentLimit: number | null
+): Promise<void> {
+	const sql = getSql();
+	await sql`
+		UPDATE discovered_urls SET status = 'failed', last_error = 'Worker persistence failure',
+			attempts = GREATEST(attempts, ${permanentLimit ?? attempts}),
+			next_retry_at = CASE WHEN ${permanentLimit !== null} THEN NULL ELSE now() + interval '15 minutes' END,
+			updated_at = now()
+		WHERE id = ${urlId} AND status = 'processing' AND attempts = ${attempts}
+	`;
+}
+
+export async function markUrlPermanentlyFailed(
+	urlId: number,
+	errorMessage: string,
+	maxAttempts = 5
+): Promise<void> {
+	const sql = getSql();
+	await sql`
+		UPDATE discovered_urls SET status = 'failed', attempts = GREATEST(attempts, ${maxAttempts}),
+			last_error = ${errorMessage.slice(0, 1000)}, next_retry_at = NULL, updated_at = now()
+		WHERE id = ${urlId}
+	`;
+}
+
 export async function markUrlFailed(
 	urlId: number,
 	errorMessage: string,
@@ -480,6 +510,18 @@ export async function upsertArticle(input: UpsertArticleInput): Promise<number> 
 	return Number(row.id);
 }
 
+export async function failStaleCrawlRuns(sql = getSql(), staleMinutes = 30): Promise<number> {
+	if (!Number.isSafeInteger(staleMinutes) || staleMinutes < 1) {
+		throw new RangeError('staleMinutes must be a positive integer');
+	}
+	const result = await sql`
+		UPDATE crawl_runs SET status = 'error', finished_at = now(),
+			error_summary = 'Worker interrupted or run exceeded stale threshold'
+		WHERE status = 'running' AND started_at < now() - ${staleMinutes} * interval '1 minute'
+	`;
+	return result.count;
+}
+
 export async function startCrawlRun(jobType: CrawlJobType): Promise<number> {
 	const sql = getSql();
 	const [row] = await sql<{ id: number }[]>`
@@ -514,18 +556,23 @@ export async function finishCrawlRun(
 
 // Enrichment and story clusters
 
+type PendingArticle = Pick<
+	ArticleDbRow,
+	'id' | 'title' | 'lead' | 'language' | 'source_name' | 'body_text'
+>;
+
 export async function listArticlesPendingEnrichment(
 	limit = 10,
 	maxAttempts = 5
-): Promise<ArticleDbRow[]> {
+): Promise<PendingArticle[]> {
 	const sql = getSql();
-	const rows = await sql`
-		SELECT ${articleColumns()} FROM articles a
-		WHERE embedding IS NULL AND enrichment_attempts < ${maxAttempts}
+	const rows = await sql<PendingArticle[]>`
+		SELECT id, title, lead, language, source_name, left(body_text, 6000) AS body_text
+		FROM articles WHERE embedding IS NULL AND enrichment_attempts < ${maxAttempts}
 		ORDER BY enrichment_attempts ASC, published_at DESC NULLS LAST, id DESC
 		LIMIT ${limit}
 	`;
-	return rows.map(mapArticleRow);
+	return rows.map((row) => ({ ...row, id: Number(row.id) }));
 }
 
 export async function saveArticleEnrichment(
@@ -556,6 +603,15 @@ export async function markArticleEnrichmentFailed(
 	`;
 }
 
+export async function recordClusteringFailure(articleId: number, message: string): Promise<void> {
+	const sql = getSql();
+	const result = await sql`
+		UPDATE articles SET enrichment_error = ${message.slice(0, 1000)}, updated_at = now()
+		WHERE id = ${articleId} AND embedding IS NOT NULL
+	`;
+	if (!result.count) throw new Error('No enriched article found for clustering failure');
+}
+
 export async function assignArticleCluster(
 	articleId: number,
 	similarityThreshold = 0.88,
@@ -579,13 +635,14 @@ export async function assignArticleCluster(
 			WHERE id = ${articleId} OR id = (SELECT id FROM nearest)
 			ORDER BY id FOR UPDATE
 		`;
+		const current = pair.find((row) => Number(row.id) === articleId);
+		if (current?.cluster_id) return current.cluster_id;
 		if (pair.length !== 2) return null;
 		const neighbor = pair.find((row) => Number(row.id) !== articleId)!;
-		const clusterId =
-			neighbor.cluster_id ?? pair.find((row) => row.cluster_id)?.cluster_id ?? crypto.randomUUID();
+		const clusterId = neighbor.cluster_id ?? crypto.randomUUID();
 		await tx`
 			UPDATE articles SET cluster_id = ${clusterId}, updated_at = now()
-			WHERE id IN (${articleId}, ${neighbor.id}) AND cluster_id IS DISTINCT FROM ${clusterId}
+			WHERE id IN (${articleId}, ${neighbor.id}) AND cluster_id IS NULL
 		`;
 		return clusterId;
 	});

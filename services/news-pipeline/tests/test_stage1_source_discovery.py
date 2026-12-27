@@ -294,6 +294,14 @@ class DiscoveryTests(unittest.TestCase):
             self.discovery.is_archive_route(BASE + "/otsing?category=kontakt")
         )
 
+    def test_health_response_supplies_homepage_candidates_once(self):
+        self.pages[BASE] = response(
+            BASE + "/et/", '<a href="eriuudised">Uudised</a>'
+        )
+        self.discovery.analyze_domain(self.org, BASE)
+        self.assertEqual(self.requests.count(BASE), 1)
+        self.assertIn(BASE + "/et/eriuudised", self.requests)
+
     def test_redirect_host_and_deduplication(self):
         old = "http://www.maaamet.ee"
         self.pages[old] = response(BASE + "/et")

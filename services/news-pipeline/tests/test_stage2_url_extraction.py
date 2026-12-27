@@ -25,7 +25,7 @@ def context(path="/et/uudised", route_type="news", **fields):
 def discover(ctx, responses, **kwargs):
     visited = []
 
-    def get(url, timeout):
+    def get(url, timeout, *, budget):
         visited.append(url)
         result = responses[url.removeprefix(BASE)]
         if isinstance(result, Exception):
@@ -39,6 +39,60 @@ def discover(ctx, responses, **kwargs):
 
 
 class UrlTests(unittest.TestCase):
+    def test_non_articles_in_listings_and_feeds(self):
+        cases = [
+            ("riigikontroll.ee/taxonomy/term/174", ""),
+            ("agency.ee/et/taxonomy/term/401/?page=2", ""),
+            ("bolt.eu/et-ee/support/categories/115000431394", ""),
+            ("bolt.eu/support/category/kliendid/1234", ""),
+            ("agency.ee/uudised/liitu-uudiskirjaga", ""),
+            ("www.eestipank.ee/kalender/kommentaar-08012027", ""),
+            ("eestipank.ee/publikatsioonid/majandus/2026/majandus-42026", ""),
+            ("www.koda.ee/et/uudised/podcast", ""),
+            ("koda.ee/et/uudised/liitu-uudiskirjaga", ""),
+            ("koda.ee/et/node/3561", ""),
+            ("koda.ee/node/2222", " OTSING   liikmeskonnast "),
+            ("stat.ee/et/uudised/andmeanaluutik-11", ""),
+            ("stat.ee/et/uudised/andmehalduse-teenusejuht", ""),
+            ("stat.ee/et/uudised/vaba-koht", "Tule statistikaametisse arendajaks"),
+            ("stat.ee/uudised/koht", "Andme&shy;analüütik"),
+            ("www.tkmgrupp.ee/investorile/uldkoosolek-2026", ""),
+            ("eis.ee/eis-strateegia-2026-2028", ""),
+            ("pangaliit.ee/finantskirjaoskus/tegevused/rahatarkuse-kuu-2027", ""),
+            ("WWW.TKMGRUPP.EE:443/et/investorile/%C3%BCldkoosolek-2026", ""),
+        ]
+        for url, title in cases:
+            for feed in (False, True):
+                with self.subTest(url=url, feed=feed):
+                    self.assertFalse(stage2.looks_like_article("https://" + url, title, feed=feed))
+
+    def test_numeric_and_dated_articles_remain_valid(self):
+        for url in [
+            "https://koda.ee/et/node/14235",
+            "https://agency.ee/teema-1234",
+            "https://pangaliit.ee/uudised/rahatarkuse-kuu-2027",
+            "https://eis.ee/majanduse-ulevaade-2026",
+            "https://stat.ee/et/uudised/andmeanaluutik-selgitab-tulemusi-2026",
+            "https://agency.ee/2026/12/27/uus-kord",
+            "https://agency.ee/node/3561",
+        ]:
+            with self.subTest(url=url):
+                self.assertTrue(stage2.looks_like_article(url))
+
+    def test_feed_and_saved_samples_apply_title_rules(self):
+        url = "https://stat.ee/et/uudised/uus-voimalus"
+        title = "Statistikaameti teenustiim ootab liituma arendajat"
+        xml = f"<rss><channel><item><link>{url}</link><title>{title}</title></item></channel></rss>"
+        self.assertEqual(list(stage2.parse_feed(xml, BASE)), [])
+        ctx = context("/rss", "rss", latest_items=[
+            {"url": url, "title": title},
+            {"url": "https://koda.ee/node/123", "anchor_text": "Otsing liikmeskonnast"},
+            {"url": "/taxonomy/term/123"},
+            {"url": "/node/14235"},
+        ])
+        rows, _ = discover(ctx, {"/rss": requests.Timeout("offline")})
+        self.assertEqual([r["url"] for r in rows if "url" in r], [BASE + "/node/14235"])
+
     def test_category_paths_and_archives(self):
         for path in [
             "https://www.politsei.ee/et/uudised/liiklusinfo",
@@ -416,6 +470,64 @@ def response(status=200, **headers):
 
 
 class HttpTests(unittest.TestCase):
+    def test_route_deadline_bounds_retries_and_exports_diagnostics(self):
+        now = [0.0]
+
+        def advance(delay):
+            now[0] += delay
+
+        def slow_get(url, timeout, **kwargs):
+            self.assertLessEqual(timeout.total, 5 - now[0])
+            now[0] += 1.5
+            return response(503)
+
+        with (
+            patch.object(stage2.time, "monotonic", side_effect=lambda: now[0]),
+            patch.object(stage2.time, "sleep", side_effect=advance),
+            patch.object(requests.Session, "get", side_effect=slow_get) as get,
+        ):
+            rows, errors = stage2.extract_routes(
+                [context("/rss", "rss", latest_items=[{"url": "/node/14235"}])],
+                workers=1, delay=0, timeout=25, route_timeout=5,
+                max_pages=5, max_sitemaps_per_route=5, max_urls_per_route=5,
+            )
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(rows[0]["url"], BASE + "/node/14235")
+        self.assertIn("deadline", errors[0]["message"])
+        self.assertEqual(errors[0]["duration_seconds"], 4)
+        self.assertEqual(errors[0]["status"], 503)
+        self.assertEqual(errors[0]["attempts"], 2)
+
+    def test_retry_after_beyond_deadline_does_not_block_worker(self):
+        client = stage2.HttpClient(0)
+        with (
+            patch.object(stage2.time, "sleep") as sleep,
+            patch.object(requests.Session, "get", return_value=response(429, **{"Retry-After": "60"})) as get,
+        ):
+            first, = stage2.discover_route(context("/rss", "rss"), 25, client=client)
+            second, = stage2.discover_route(context("/rss", "rss"), 25, client=client)
+        self.assertEqual((first["status"], first["attempts"]), (429, 1))
+        self.assertEqual(second["attempts"], 0)
+        self.assertEqual(get.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_route_budget_is_shared_across_pages(self):
+        now = [0.0]
+        budgets = []
+
+        def page(url, timeout, *, budget):
+            budgets.append(timeout)
+            now[0] += 3
+            return url, "text/html", '<a href="?page=2" rel="next">Next</a>'
+
+        with (
+            patch.object(stage2.time, "monotonic", side_effect=lambda: now[0]),
+            patch.object(stage2, "fetch", side_effect=page),
+        ):
+            rows = list(stage2.discover_route(context(), 25, route_timeout=5))
+        self.assertEqual(budgets, [5, 2])
+        self.assertIn("deadline", rows[0]["_error"])
+
     def test_non_retryable(self):
         for status in (400, 401, 403, 404, 410):
             with (
@@ -478,7 +590,7 @@ class CliTests(unittest.TestCase):
     def test_parallel_domains_deterministic_merge_and_errors(self):
         barrier = threading.Barrier(2, timeout=5)
 
-        def fetch(url, timeout):
+        def fetch(url, timeout, *, budget):
             if url.endswith("/news"):
                 barrier.wait()
             if url.endswith("/bad"):

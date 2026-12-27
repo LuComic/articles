@@ -13,6 +13,12 @@ const MAX_RETRY_AFTER_MS = 60_000;
 const BINARY_EXTENSION_RE =
   /\.(?:pdf|zip|docx?|xlsx?|pptx?|jpe?g|png|gif|webp)$/i;
 
+export class HttpStatusError extends Error {
+  constructor(readonly status: number, statusText: string) {
+    super(`HTTP ${status} ${statusText}`.trim());
+  }
+}
+
 export class UnsupportedContentTypeError extends Error {
   constructor(readonly contentType: string) {
     super(`Unsupported content type: ${contentType}. Expected HTML or XML.`);
@@ -159,7 +165,7 @@ export async function fetchUrl(
     if (response && !response.ok) {
       void response.body?.cancel().catch(() => {});
       const { status, statusText } = response;
-      failure = new Error(`HTTP ${status} ${statusText}`.trim());
+      failure = new HttpStatusError(status, statusText);
       if (status !== 429 && (status < 500 || status > 599)) throw failure;
       delay = retryAfterMs(response.headers.get("retry-after"));
       if (delay !== undefined) {
