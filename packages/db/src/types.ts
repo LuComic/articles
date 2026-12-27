@@ -70,6 +70,11 @@ export interface ArticleDbRow {
 	content_hash: string | null;
 	ai_summary: string | null;
 	keywords: string[];
+	entities: ArticleEntities;
+	enriched_at: string | null;
+	enrichment_attempts: number;
+	enrichment_error: string | null;
+	enrichment_model: string | null;
 	cluster_id: string | null;
 	created_at: string;
 	updated_at: string;
@@ -138,4 +143,48 @@ export interface UpsertArticleInput {
 	extractionMethod?: string | null;
 	extractionConfidence?: string | null;
 	contentHash?: string | null;
+}
+
+export interface ArticleEntities {
+	organizations: string[];
+	people: string[];
+	locations: string[];
+	laws: string[];
+}
+
+export interface ArticleEnrichmentUpdate {
+	aiSummary: string | null;
+	keywords: string[];
+	entities: ArticleEntities;
+	embedding: number[];
+	enrichmentModel: string;
+}
+
+export type UserEventType = 'click' | 'read' | 'bookmark' | 'dismiss';
+
+export interface UserProfileRow {
+	user_id: string;
+	followed_topics: string[];
+	followed_keywords: string[];
+	has_interest_embedding: boolean;
+	created_at: string;
+	updated_at: string;
+}
+
+export interface RecordUserEventInput {
+	userId: string;
+	articleId: number;
+	eventType: UserEventType;
+	dwellSeconds?: number | null;
+}
+
+export type CandidateArticleRow = ArticleDbRow & { semantic_similarity: number | null };
+
+export interface RankedArticle {
+	article: ArticleDbRow;
+	score: number;
+	semanticSimilarity: number | null;
+	freshnessScore: number;
+	topicKeywordScore: number;
+	reasons: string[];
 }

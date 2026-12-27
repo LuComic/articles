@@ -7,6 +7,8 @@
     "check": "tsc -p tsconfig.json --noEmit",
     "sync": "bun run src/index.ts sync",
     "extract": "bun run src/index.ts extract",
+    "enrich": "bun run src/index.ts enrich",
+    "once": "bun run src/index.ts once",
     "loop": "bun run src/index.ts loop"
   },
   "dependencies": {

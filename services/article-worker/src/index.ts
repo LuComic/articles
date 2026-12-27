@@ -1,6 +1,9 @@
-import { closeDb, runMigrations } from '@news/db';
+import { closeDb, loadRootEnv, runMigrations } from '@news/db';
+import { runEnrichBatch } from './enrichBatch.js';
 import { runExtractBatch } from './extractBatch.js';
 import { syncPipelineOutputs } from './syncPipeline.js';
+
+loadRootEnv();
 
 const command = process.argv[2] ?? 'loop';
 let stopping = false;
@@ -46,6 +49,9 @@ async function runLoop(): Promise<void> {
 				const result = await runExtractBatch();
 				if (result.claimed === 0) break;
 			}
+			if (!stopping) {
+				await runEnrichBatch({ shouldStop: () => stopping });
+			}
 		} catch (err) {
 			console.error('[worker] cycle error:', err);
 		}
@@ -53,6 +59,25 @@ async function runLoop(): Promise<void> {
 		if (!stopping) {
 			await sleep(intervalMs);
 		}
+	}
+}
+
+async function runOnce(): Promise<void> {
+	const autoMigrate = process.env.AUTO_MIGRATE !== 'false';
+	if (autoMigrate) {
+		await runMigrations();
+	}
+
+	await syncPipelineOutputs();
+
+	while (!stopping) {
+		const result = await runExtractBatch();
+		if (result.claimed === 0) break;
+	}
+
+	while (!stopping) {
+		const result = await runEnrichBatch({ shouldStop: () => stopping });
+		if (result.skipped || result.processed === 0) break;
 	}
 }
 
@@ -64,10 +89,16 @@ async function main(): Promise<void> {
 			await syncPipelineOutputs();
 		} else if (command === 'extract') {
 			await runExtractBatch();
+		} else if (command === 'enrich') {
+			await runEnrichBatch({ shouldStop: () => stopping });
+		} else if (command === 'once') {
+			await runOnce();
 		} else if (command === 'loop') {
 			await runLoop();
 		} else {
-			console.error(`Unknown worker command: ${command}. Expected: sync | extract | loop`);
+			console.error(
+				`Unknown worker command: ${command}. Expected: sync | extract | enrich | once | loop`
+			);
 			process.exitCode = 1;
 		}
 	} finally {

@@ -20,7 +20,10 @@
 			<a href={resolve('/')} class="display-font text-base text-(--ink) hover:underline">
 				Uudiste ülevaade
 			</a>
-			<a href={resolve('/topics')} class="hover:underline">Teemad</a>
+			<nav aria-label="Jalus" class="flex gap-4">
+				<a href={resolve('/topics')} class="hover:underline">Teemad</a>
+				<a href={resolve('/for-you')} class="hover:underline">Sulle</a>
+			</nav>
 		</footer>
 	</div>
 </div>

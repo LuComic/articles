@@ -1,9 +1,5 @@
-import type { ArticleDbRow } from '@news/db';
-import {
-	buildArticleSlug,
-	formatPublishedAt,
-	isValidImageUrl
-} from '@news/db/formatting';
+import type { ArticleDbRow, ArticleEntities } from '@news/db';
+import { buildArticleSlug, formatPublishedAt, isValidImageUrl } from '@news/db/formatting';
 import { getTopicBySlug, type TopicSlug } from '$lib/topics.js';
 
 export type DashboardError = {
@@ -13,6 +9,10 @@ export type DashboardError = {
 };
 
 export type NewsCard = {
+	id: number;
+	aiSummary: string | null;
+	keywords: string[];
+	clusterId: string | null;
 	slug: string;
 	title: string;
 	summary: string;
@@ -27,7 +27,14 @@ export type NewsCard = {
 	topicSlug: TopicSlug;
 };
 
+export type PersonalizedNewsCard = NewsCard & {
+	score: number;
+	reasons: string[];
+	bookmarked: boolean;
+};
+
 export type NewsArticle = NewsCard & {
+	entities: ArticleEntities;
 	lead: string | null;
 	author: string | null;
 	bodyText: string;
@@ -55,6 +62,11 @@ export function fromDbArticle(row: ArticleDbRow): NewsArticle {
 	const topicLabel = topic?.label ?? row.topic_label ?? 'Valitsus';
 
 	return {
+		id: row.id,
+		aiSummary: row.ai_summary,
+		keywords: row.keywords,
+		clusterId: row.cluster_id,
+		entities: row.entities,
 		slug: row.slug,
 		title: row.title,
 		summary: row.ai_summary || row.summary,
@@ -79,6 +91,10 @@ export function fromDbArticle(row: ArticleDbRow): NewsArticle {
 
 export function toNewsCard(article: NewsArticle): NewsCard {
 	return {
+		id: article.id,
+		aiSummary: article.aiSummary,
+		keywords: article.keywords,
+		clusterId: article.clusterId,
 		slug: article.slug,
 		title: article.title,
 		summary: article.summary,

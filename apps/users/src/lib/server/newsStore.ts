@@ -1,12 +1,16 @@
 import {
 	getArticleBySlugFromDb,
+	getClusterSiblingsFromDb,
+	getPersonalizedFeedFromDb,
+	getUserEventArticleIds,
+	type UserProfileRow,
 	getLatestCrawlRun,
 	getRelatedArticlesFromDb,
 	getTopicCountsFromDb,
 	getTotalArticleCount,
 	isDatabaseConfigured,
 	listArticlesByTopicFromDb,
-	listRecentArticles,
+	listClusterDeduplicatedRecentArticles,
 	searchArticlesFromDb
 } from '@news/db';
 import {
@@ -16,7 +20,8 @@ import {
 	type DashboardData,
 	type DashboardError,
 	type NewsArticle,
-	type NewsCard
+	type NewsCard,
+	type PersonalizedNewsCard
 } from '$lib/newsDashboard.js';
 import { getTopicBySlug, type TopicDefinition } from '$lib/topics.js';
 
@@ -32,7 +37,7 @@ export async function getDashboard(): Promise<DashboardData> {
 	}
 
 	const [rows, topicCounts, totalArticles, latestRun] = await Promise.all([
-		listRecentArticles(24),
+		listClusterDeduplicatedRecentArticles(24),
 		getTopicCountsFromDb(),
 		getTotalArticleCount(),
 		getLatestCrawlRun('extract')
@@ -113,4 +118,34 @@ export async function searchNews(query: string): Promise<{
 		results: results.map((row) => toNewsCard(fromDbArticle(row))),
 		totalArticles
 	};
+}
+
+export async function getClusterSiblings(article: NewsArticle, limit = 5): Promise<NewsCard[]> {
+	if (!isDatabaseConfigured() || !article.clusterId) return [];
+	const rows = await getClusterSiblingsFromDb(article.slug, article.clusterId, limit);
+	return rows.map((row) => toNewsCard(fromDbArticle(row)));
+}
+
+export function publicProfile(profile?: UserProfileRow) {
+	return {
+		followedTopics: profile?.followed_topics ?? [],
+		followedKeywords: profile?.followed_keywords ?? [],
+		hasInterestEmbedding: profile?.has_interest_embedding ?? false
+	};
+}
+
+export async function getPersonalizedFeed(userId: string, limit = 20) {
+	if (!isDatabaseConfigured()) return { profile: publicProfile(), items: [], bookmarkedIds: [] };
+	const [feed, bookmarkedIds] = await Promise.all([
+		getPersonalizedFeedFromDb(userId, limit),
+		getUserEventArticleIds(userId, 'bookmark')
+	]);
+	const saved = new Set(bookmarkedIds);
+	const items: PersonalizedNewsCard[] = feed.items.map(({ article, score, reasons }) => ({
+		...toNewsCard(fromDbArticle(article)),
+		score,
+		reasons,
+		bookmarked: saved.has(article.id)
+	}));
+	return { profile: publicProfile(feed.profile), items, bookmarkedIds };
 }

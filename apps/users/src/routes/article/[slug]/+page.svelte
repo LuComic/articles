@@ -1,11 +1,37 @@
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
 	import { resolve } from '$app/paths';
+	import Bookmark from '$lib/components/Bookmark.svelte';
+	import { sendEvent } from '$lib/userEvents.js';
 	import ArticleImage from '$lib/components/ArticleImage.svelte';
 	import type { PageProps } from './$types.js';
 
 	let { data }: PageProps = $props();
 	const article = $derived(data.article);
 	const topicHref = $derived(`/topics?topic=${article.topicSlug}` as const);
+	const keywords = $derived.by(() => {
+		const unique = new SvelteMap<string, string>();
+		for (const tag of [...article.tags, ...article.keywords]) {
+			const label = tag.trim();
+			const key = label.toLocaleLowerCase('et');
+			if (label && !unique.has(key)) unique.set(key, label);
+		}
+		return [...unique.values()];
+	});
+	const entities = $derived(
+		[
+			{ label: 'Organisatsioonid', values: article.entities.organizations },
+			{ label: 'Asukohad', values: article.entities.locations },
+			{ label: 'Õigusaktid', values: article.entities.laws },
+			{ label: 'Inimesed', values: article.entities.people }
+		].filter((group) => group.values.length)
+	);
+
+	$effect(() => {
+		const id = article.id;
+		const timer = setTimeout(() => void sendEvent(id, 'read', { dwellSeconds: 15 }), 15000);
+		return () => clearTimeout(timer);
+	});
 </script>
 
 <svelte:head><title>{article.title} — Uudiste ülevaade</title></svelte:head>
@@ -39,6 +65,9 @@
 					<li>{article.publishedLabel}</li>
 					<li>{article.readMinutes} min lugemist</li>
 				</ul>
+				{#key article.id}
+					<Bookmark articleId={article.id} bookmarked={data.isBookmarked} />
+				{/key}
 				<!-- eslint-disable svelte/no-navigation-without-resolve -->
 				<a
 					href={article.url}
@@ -59,16 +88,35 @@
 			eager
 		/>
 
+		{#if article.aiSummary}
+			<aside
+				class="mx-auto mt-7 max-w-[70ch] border-l-2 border-(--line) bg-(--hover-gray) px-5 py-4"
+			>
+				<h2 class="mb-1 text-sm font-semibold text-(--muted)">AI kokkuvõte</h2>
+				<p class="leading-relaxed">{article.aiSummary}</p>
+			</aside>
+		{/if}
+
 		<!-- eslint-disable-next-line svelte/no-at-html-tags -->
 		<div class="article-prose">{@html data.bodyHtml}</div>
 
 		<div class="mx-auto max-w-[70ch]">
-			{#if article.tags.length}
+			{#if keywords.length}
 				<ul aria-label="Märksõnad" class="mb-5 flex flex-wrap gap-2">
-					{#each article.tags as tag, index (index)}
+					{#each keywords as tag (tag)}
 						<li class="topic-tag">{tag}</li>
 					{/each}
 				</ul>
+			{/if}
+			{#if entities.length}
+				<dl class="mb-6 space-y-2 text-sm leading-relaxed">
+					{#each entities as group (group.label)}
+						<div class="grid gap-x-4 sm:grid-cols-[10rem_1fr]">
+							<dt class="font-medium text-(--muted)">{group.label}</dt>
+							<dd class="wrap-anywhere">{group.values.join(', ')}</dd>
+						</div>
+					{/each}
+				</dl>
 			{/if}
 			<footer class="rounded-sm bg-(--hover-gray) p-4 text-sm">
 				<p class="font-medium">Algallikas</p>
@@ -85,6 +133,25 @@
 			</footer>
 		</div>
 	</article>
+
+	{#if data.clusterSiblings.length}
+		<section class="mt-10 border-t border-(--line) pt-6">
+			<h2 class="display-font mb-2 text-3xl">Samal teemal teistest allikatest</h2>
+			<ul class="divide-y divide-(--line)">
+				{#each data.clusterSiblings as item (item.id)}
+					<li class="py-4">
+						<p class="mb-1 text-sm text-(--muted)">{item.sourceName} · {item.publishedLabel}</p>
+						<a
+							class="display-font text-xl hover:underline"
+							href={resolve('/article/[slug]', { slug: item.slug })}
+						>
+							{item.title}
+						</a>
+					</li>
+				{/each}
+			</ul>
+		</section>
+	{/if}
 
 	{#if data.related.length}
 		<section class="mt-10 border-t border-(--line) pt-6">

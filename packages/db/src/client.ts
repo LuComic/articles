@@ -8,8 +8,8 @@ export type SqlClient = postgres.Sql;
 let cachedSql: SqlClient | null = null;
 let rootEnvLoaded = false;
 
-function loadRootEnvIfNeeded(): void {
-	if (rootEnvLoaded || process.env.DATABASE_URL) return;
+export function loadRootEnv(): void {
+	if (rootEnvLoaded) return;
 	rootEnvLoaded = true;
 
 	const rootEnvPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '.env');
@@ -35,12 +35,12 @@ function loadRootEnvIfNeeded(): void {
 			}
 		}
 	} catch {
-		// Ignore unreadable .env; caller will see missing DATABASE_URL if needed.
+		// Ignore unreadable .env; caller will see missing env vars if needed.
 	}
 }
 
 export function getDatabaseUrl(): string | null {
-	loadRootEnvIfNeeded();
+	loadRootEnv();
 	const value = process.env.DATABASE_URL?.trim();
 	return value ? value : null;
 }

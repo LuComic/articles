@@ -1,5 +1,17 @@
+import type postgres from 'postgres';
 import { getSql } from './client.js';
+import {
+	computeUserInterestEmbedding,
+	formatPgVector,
+	parsePgVector,
+	rankPersonalizedCandidates
+} from './recommendations.js';
 import type {
+	ArticleEnrichmentUpdate,
+	RankedArticle,
+	RecordUserEventInput,
+	UserEventType,
+	UserProfileRow,
 	ArticleDbRow,
 	CrawlJobType,
 	CrawlRunRow,
@@ -27,6 +39,7 @@ function asStringArray(value: unknown): string[] {
 }
 
 function mapArticleRow(row: Record<string, unknown>): ArticleDbRow {
+	const entities = (row.entities ?? {}) as Record<string, unknown>;
 	return {
 		id: Number(row.id),
 		url_id: row.url_id === null || row.url_id === undefined ? null : Number(row.url_id),
@@ -60,6 +73,16 @@ function mapArticleRow(row: Record<string, unknown>): ArticleDbRow {
 		content_hash: row.content_hash ? String(row.content_hash) : null,
 		ai_summary: row.ai_summary ? String(row.ai_summary) : null,
 		keywords: asStringArray(row.keywords),
+		entities: {
+			organizations: asStringArray(entities.organizations),
+			people: asStringArray(entities.people),
+			locations: asStringArray(entities.locations),
+			laws: asStringArray(entities.laws)
+		},
+		enriched_at: row.enriched_at ? new Date(String(row.enriched_at)).toISOString() : null,
+		enrichment_attempts: Number(row.enrichment_attempts),
+		enrichment_error: row.enrichment_error == null ? null : String(row.enrichment_error),
+		enrichment_model: row.enrichment_model == null ? null : String(row.enrichment_model),
 		cluster_id: row.cluster_id ? String(row.cluster_id) : null,
 		created_at: new Date(String(row.created_at)).toISOString(),
 		updated_at: new Date(String(row.updated_at)).toISOString()
@@ -70,17 +93,26 @@ function mapArticleRow(row: Record<string, unknown>): ArticleDbRow {
 // Read queries (used by apps/users)
 // ---------------------------------------------------------------------------
 
+function articleColumns() {
+	const sql = getSql();
+	return sql`
+		a.id, a.url_id, a.source_id, a.slug, a.url, a.final_url, a.source_domain,
+		a.source_name, a.title, a.lead, a.summary, a.author, a.body_text,
+		a.body_markdown, a.tags, a.language, a.images, a.image_url, a.links,
+		a.topic_slug, a.topic_label, a.read_minutes, a.published_at, a.modified_at,
+		a.retrieved_at, a.extraction_method, a.extraction_confidence,
+		a.content_hash, a.ai_summary, a.keywords, a.cluster_id,
+		a.entities, a.enriched_at, a.enrichment_attempts, a.enrichment_error, a.enrichment_model,
+		a.created_at, a.updated_at
+	`;
+}
+
 export async function listRecentArticles(limit = 30): Promise<ArticleDbRow[]> {
 	const sql = getSql();
 	const rows = await sql`
 		SELECT
-			id, url_id, source_id, slug, url, final_url, source_domain, source_name,
-			title, lead, summary, author, body_text, body_markdown, tags, language,
-			images, image_url, links, topic_slug, topic_label, read_minutes,
-			published_at, modified_at, retrieved_at, extraction_method,
-			extraction_confidence, content_hash, ai_summary, keywords, cluster_id,
-			created_at, updated_at
-		FROM articles
+			${articleColumns()}
+		FROM articles a
 		ORDER BY published_at DESC NULLS LAST, id DESC
 		LIMIT ${limit}
 	`;
@@ -91,13 +123,8 @@ export async function getArticleBySlugFromDb(slug: string): Promise<ArticleDbRow
 	const sql = getSql();
 	const rows = await sql`
 		SELECT
-			id, url_id, source_id, slug, url, final_url, source_domain, source_name,
-			title, lead, summary, author, body_text, body_markdown, tags, language,
-			images, image_url, links, topic_slug, topic_label, read_minutes,
-			published_at, modified_at, retrieved_at, extraction_method,
-			extraction_confidence, content_hash, ai_summary, keywords, cluster_id,
-			created_at, updated_at
-		FROM articles
+			${articleColumns()}
+		FROM articles a
 		WHERE slug = ${slug}
 		LIMIT 1
 	`;
@@ -116,28 +143,20 @@ export async function getRelatedArticlesFromDb(
 	const sql = getSql();
 	const rows = await sql`
 		WITH target AS (
-			SELECT id, embedding
-			FROM articles
+			SELECT id, embedding, cluster_id
+			FROM articles a
 			WHERE slug = ${articleSlug}
 			LIMIT 1
 		)
 		SELECT
-			a.id, a.url_id, a.source_id, a.slug, a.url, a.final_url, a.source_domain,
-			a.source_name, a.title, a.lead, a.summary, a.author, a.body_text,
-			a.body_markdown, a.tags, a.language, a.images, a.image_url, a.links,
-			a.topic_slug, a.topic_label, a.read_minutes, a.published_at, a.modified_at,
-			a.retrieved_at, a.extraction_method, a.extraction_confidence,
-			a.content_hash, a.ai_summary, a.keywords, a.cluster_id,
-			a.created_at, a.updated_at
+			${articleColumns()}
 		FROM articles a
 		CROSS JOIN target t
 		WHERE a.id != t.id
+			AND (t.cluster_id IS NULL OR a.cluster_id IS DISTINCT FROM t.cluster_id)
 		ORDER BY
-			CASE
-				WHEN t.embedding IS NOT NULL AND a.embedding IS NOT NULL
-					THEN (a.embedding <=> t.embedding)
-				ELSE 2.0
-			END ASC,
+			(COALESCE(a.published_at, a.created_at) >= now() - interval '30 days') DESC,
+			(a.embedding <=> t.embedding) ASC NULLS LAST,
 			CASE WHEN a.topic_slug = ${topicSlug} THEN 0 ELSE 1 END ASC,
 			a.published_at DESC NULLS LAST,
 			a.id DESC
@@ -150,7 +169,7 @@ export async function getTopicCountsFromDb(): Promise<Record<string, number>> {
 	const sql = getSql();
 	const rows = await sql<{ topic_slug: string; count: string }[]>`
 		SELECT topic_slug, COUNT(*)::text AS count
-		FROM articles
+		FROM articles a
 		GROUP BY topic_slug
 	`;
 	const counts: Record<string, number> = {};
@@ -167,13 +186,8 @@ export async function listArticlesByTopicFromDb(
 	const sql = getSql();
 	const rows = await sql`
 		SELECT
-			id, url_id, source_id, slug, url, final_url, source_domain, source_name,
-			title, lead, summary, author, body_text, body_markdown, tags, language,
-			images, image_url, links, topic_slug, topic_label, read_minutes,
-			published_at, modified_at, retrieved_at, extraction_method,
-			extraction_confidence, content_hash, ai_summary, keywords, cluster_id,
-			created_at, updated_at
-		FROM articles
+			${articleColumns()}
+		FROM articles a
 		WHERE topic_slug = ${topicSlug}
 		ORDER BY published_at DESC NULLS LAST, id DESC
 		LIMIT ${limit}
@@ -198,14 +212,9 @@ export async function searchArticlesFromDb(
 	const likePattern = `%${trimmed}%`;
 	const rows = await sql`
 		SELECT
-			id, url_id, source_id, slug, url, final_url, source_domain, source_name,
-			title, lead, summary, author, body_text, body_markdown, tags, language,
-			images, image_url, links, topic_slug, topic_label, read_minutes,
-			published_at, modified_at, retrieved_at, extraction_method,
-			extraction_confidence, content_hash, ai_summary, keywords, cluster_id,
-			created_at, updated_at,
+			${articleColumns()},
 			ts_rank_cd(search_tsv, websearch_to_tsquery('simple', ${trimmed})) AS rank
-		FROM articles
+		FROM articles a
 		WHERE search_tsv @@ websearch_to_tsquery('simple', ${trimmed})
 			OR title ILIKE ${likePattern}
 			OR source_name ILIKE ${likePattern}
@@ -334,10 +343,7 @@ export async function enqueueDiscoveredUrls(inputs: EnqueueUrlInput[]): Promise<
 	return { inserted, total: inputs.length };
 }
 
-export async function claimPendingUrls(
-	limit = 20,
-	maxAttempts = 5
-): Promise<DiscoveredUrlRow[]> {
+export async function claimPendingUrls(limit = 20, maxAttempts = 5): Promise<DiscoveredUrlRow[]> {
 	const sql = getSql();
 	const rows = await sql<DiscoveredUrlRow[]>`
 		WITH next_batch AS (
@@ -506,4 +512,228 @@ export async function finishCrawlRun(
 	`;
 }
 
-import type postgres from 'postgres';
+// Enrichment and story clusters
+
+export async function listArticlesPendingEnrichment(
+	limit = 10,
+	maxAttempts = 5
+): Promise<ArticleDbRow[]> {
+	const sql = getSql();
+	const rows = await sql`
+		SELECT ${articleColumns()} FROM articles a
+		WHERE embedding IS NULL AND enrichment_attempts < ${maxAttempts}
+		ORDER BY enrichment_attempts ASC, published_at DESC NULLS LAST, id DESC
+		LIMIT ${limit}
+	`;
+	return rows.map(mapArticleRow);
+}
+
+export async function saveArticleEnrichment(
+	articleId: number,
+	update: ArticleEnrichmentUpdate
+): Promise<void> {
+	const sql = getSql();
+	await sql`
+		UPDATE articles SET
+			ai_summary = ${update.aiSummary}, keywords = ${update.keywords},
+			entities = ${sql.json({ ...update.entities })},
+			embedding = ${formatPgVector(update.embedding)}::vector,
+			enriched_at = now(), enrichment_model = ${update.enrichmentModel},
+			enrichment_error = NULL, updated_at = now()
+		WHERE id = ${articleId}
+	`;
+}
+
+export async function markArticleEnrichmentFailed(
+	articleId: number,
+	errorMessage: string
+): Promise<void> {
+	const sql = getSql();
+	await sql`
+		UPDATE articles SET enrichment_attempts = enrichment_attempts + 1,
+			enrichment_error = ${errorMessage.slice(0, 1000)}, updated_at = now()
+		WHERE id = ${articleId} AND embedding IS NULL
+	`;
+}
+
+export async function assignArticleCluster(
+	articleId: number,
+	similarityThreshold = 0.88,
+	windowHours = 72
+): Promise<string | null> {
+	const sql = getSql();
+	return sql.begin(async (tx) => {
+		// Lock both rows in id order so concurrent workers reuse the latest cluster assignment.
+		const pair = await tx<{ id: string; cluster_id: string | null }[]>`
+			WITH nearest AS (
+				SELECT a.id
+				FROM articles t JOIN articles a ON a.id <> t.id
+				WHERE t.id = ${articleId} AND t.embedding IS NOT NULL AND a.embedding IS NOT NULL
+					AND abs(extract(epoch FROM (COALESCE(a.published_at, a.created_at)
+						- COALESCE(t.published_at, t.created_at)))) <= ${windowHours}::float8 * 3600
+					AND 1 - (a.embedding <=> t.embedding) >= ${similarityThreshold}
+				ORDER BY a.embedding <=> t.embedding, a.id
+				LIMIT 1
+			)
+			SELECT id, cluster_id FROM articles
+			WHERE id = ${articleId} OR id = (SELECT id FROM nearest)
+			ORDER BY id FOR UPDATE
+		`;
+		if (pair.length !== 2) return null;
+		const neighbor = pair.find((row) => Number(row.id) !== articleId)!;
+		const clusterId =
+			neighbor.cluster_id ?? pair.find((row) => row.cluster_id)?.cluster_id ?? crypto.randomUUID();
+		await tx`
+			UPDATE articles SET cluster_id = ${clusterId}, updated_at = now()
+			WHERE id IN (${articleId}, ${neighbor.id}) AND cluster_id IS DISTINCT FROM ${clusterId}
+		`;
+		return clusterId;
+	});
+}
+
+export async function getClusterSiblingsFromDb(
+	articleSlug: string,
+	clusterId: string | null,
+	limit = 5
+): Promise<ArticleDbRow[]> {
+	if (!clusterId) return [];
+	const sql = getSql();
+	const rows = await sql`
+		SELECT ${articleColumns()} FROM articles a
+		WHERE cluster_id = ${clusterId} AND slug <> ${articleSlug}
+		ORDER BY published_at DESC NULLS LAST, id DESC LIMIT ${limit}
+	`;
+	return rows.map(mapArticleRow);
+}
+
+export async function listClusterDeduplicatedRecentArticles(limit = 30): Promise<ArticleDbRow[]> {
+	const sql = getSql();
+	const rows = await sql`
+		SELECT ${articleColumns()} FROM articles a
+		WHERE a.cluster_id IS NULL OR a.id = (
+			SELECT b.id FROM articles b WHERE b.cluster_id = a.cluster_id
+			ORDER BY b.published_at DESC NULLS LAST, b.id DESC LIMIT 1
+		)
+		ORDER BY a.published_at DESC NULLS LAST, a.id DESC LIMIT ${limit}
+	`;
+	return rows.map(mapArticleRow);
+}
+
+// Profiles and personalization
+
+function profileColumns() {
+	const sql = getSql();
+	return sql`user_id, followed_topics, followed_keywords,
+		interest_embedding IS NOT NULL AS has_interest_embedding, created_at, updated_at`;
+}
+
+function mapProfile(row: postgres.Row): UserProfileRow {
+	return {
+		user_id: row.user_id,
+		followed_topics: asStringArray(row.followed_topics),
+		followed_keywords: asStringArray(row.followed_keywords),
+		has_interest_embedding: row.has_interest_embedding,
+		created_at: new Date(row.created_at).toISOString(),
+		updated_at: new Date(row.updated_at).toISOString()
+	};
+}
+
+export async function getOrCreateUserProfile(userId: string): Promise<UserProfileRow> {
+	const sql = getSql();
+	const [row] = await sql`SELECT ${profileColumns()} FROM user_profiles WHERE user_id = ${userId}`;
+	return row ? mapProfile(row) : updateUserPreferences(userId, {});
+}
+
+export async function updateUserPreferences(
+	userId: string,
+	input: {
+		followedTopics?: string[];
+		followedKeywords?: string[];
+		interestEmbedding?: number[] | null;
+	}
+): Promise<UserProfileRow> {
+	const sql = getSql();
+	const { followedTopics, followedKeywords, interestEmbedding } = input;
+	const [row] = await sql`
+		INSERT INTO user_profiles (user_id, followed_topics, followed_keywords, interest_embedding)
+		VALUES (${userId}, ${followedTopics ?? []}::text[], ${followedKeywords ?? []}::text[],
+			${interestEmbedding ? formatPgVector(interestEmbedding) : null}::vector)
+		ON CONFLICT (user_id) DO UPDATE SET
+			followed_topics = CASE WHEN ${followedTopics !== undefined} THEN EXCLUDED.followed_topics ELSE user_profiles.followed_topics END,
+			followed_keywords = CASE WHEN ${followedKeywords !== undefined} THEN EXCLUDED.followed_keywords ELSE user_profiles.followed_keywords END,
+			interest_embedding = CASE WHEN ${interestEmbedding !== undefined} THEN EXCLUDED.interest_embedding ELSE user_profiles.interest_embedding END,
+			updated_at = now()
+		RETURNING ${profileColumns()}
+	`;
+	return mapProfile(row);
+}
+
+export async function recordUserEvent(input: RecordUserEventInput): Promise<void> {
+	const sql = getSql();
+	await sql.begin(async (tx) => {
+		await tx`INSERT INTO user_profiles (user_id) VALUES (${input.userId}) ON CONFLICT DO NOTHING`;
+		await tx`
+			INSERT INTO user_events (user_id, article_id, event_type, dwell_seconds)
+			VALUES (${input.userId}, ${input.articleId}, ${input.eventType}, ${input.dwellSeconds ?? null})
+		`;
+	});
+}
+
+export async function getUserEventArticleIds(
+	userId: string,
+	eventType: UserEventType
+): Promise<number[]> {
+	const sql = getSql();
+	const rows = await sql`
+		SELECT DISTINCT article_id FROM user_events WHERE user_id = ${userId} AND event_type = ${eventType}
+	`;
+	return rows.map((row) => Number(row.article_id));
+}
+
+export async function recomputeUserInterestEmbedding(
+	userId: string,
+	fallbackEmbedding?: number[] | null
+): Promise<boolean> {
+	const sql = getSql();
+	const rows = await sql`
+		SELECT e.event_type, e.dwell_seconds, e.created_at, a.embedding::text AS embedding
+		FROM user_events e JOIN articles a ON a.id = e.article_id
+		WHERE e.user_id = ${userId} AND a.embedding IS NOT NULL
+		ORDER BY e.created_at DESC, e.id DESC LIMIT 100
+	`;
+	const embedding =
+		computeUserInterestEmbedding(
+			rows.map((row) => ({
+				eventType: row.event_type,
+				dwellSeconds: row.dwell_seconds,
+				createdAt: new Date(row.created_at).toISOString(),
+				embedding: parsePgVector(row.embedding) ?? []
+			}))
+		) ?? fallbackEmbedding;
+	if (!embedding) return false;
+	await updateUserPreferences(userId, { interestEmbedding: embedding });
+	return true;
+}
+
+export async function getPersonalizedFeedFromDb(
+	userId: string,
+	limit = 20
+): Promise<{ profile: UserProfileRow; items: RankedArticle[] }> {
+	const sql = getSql();
+	const profile = await getOrCreateUserProfile(userId);
+	const rows = await sql`
+		SELECT ${articleColumns()}, 1 - (a.embedding <=> p.interest_embedding) AS semantic_similarity
+		FROM articles a JOIN user_profiles p ON p.user_id = ${userId}
+		WHERE COALESCE(a.published_at, a.created_at) >= now() - interval '14 days'
+			AND NOT EXISTS (
+				SELECT 1 FROM user_events e WHERE e.user_id = p.user_id
+					AND e.article_id = a.id AND e.event_type = 'dismiss'
+			)
+		ORDER BY a.published_at DESC NULLS LAST, a.id DESC LIMIT 100
+	`;
+	const candidates = rows.map((row) => ({
+		...mapArticleRow(row),
+		semantic_similarity: row.semantic_similarity == null ? null : Number(row.semantic_similarity)
+	}));
+	return { profile, items: rankPersonalizedCandidates(candidates, profile, { limit }) };
+}

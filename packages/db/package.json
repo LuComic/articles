@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./recommendations": "./src/recommendations.ts",
     ".": {
       "types": "./src/index.ts",
       "import": "./src/index.ts"
